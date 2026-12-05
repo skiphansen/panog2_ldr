@@ -1,4 +1,4 @@
-.PHONY: help build_all prog_fpga clean_all start_console run
+.PHONY: help build_all prog_fpga clean_all start_console run load reset
 
 INIT_APP := fw/pano_ldr
 
@@ -39,4 +39,5 @@ load:
 
 reset:
 	make -C fpga reset
+
 

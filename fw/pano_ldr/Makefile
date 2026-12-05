@@ -21,7 +21,7 @@ INCLUDE_PATH += $(PANO_FW_DIR)/common
 
 
 # build optons
-OPT        = 2
+OPT        = s
 ENABLE_LST = yes
 
 BUILD_TARGETS += $(LWIP_LIB)

@@ -108,8 +108,8 @@ typedef struct {
 #define AUTOBOOT_ON        1
 #define AUTOBOOT_DELAYED   2
 
-// How long to wait for button press in milliseconds
-#define AUTO_BOOT_DELAY    10000
+// How long to wait for a button press or a command line in milliseconds
+#define AUTO_BOOT_DELAY    15000
 
 NetPrintInternal_t gNetPrint;
 struct tcp_pcb *gTcpCon;
@@ -134,10 +134,12 @@ struct netif gNetif;
 struct tcp_pcb *gTCP_pcb;
 bool gSendWelcome;
 bool gInputReady;
+bool gHaveCommand;      // set by the first command line, never cleared
 tftp_ldr_internal gTftp;
 char gTemp[1024];
 uint32_t gEthStatus;
 int gAutoBoot;
+uint32_t sys_now(void);
 uint32_t gAutoBootAdr = GOLDEN_IMAGE_ADR;
 uint32_t gBoardID;
 const char DelayedStr[] = "delayed";
@@ -214,6 +216,9 @@ int main(int argc, char *argv[])
    uint16_t Count;
    bool bHaveIP = false;
    bool bRanTest = false;
+   bool bAutoBootWait = false;
+   bool bButtonReleased = false;
+   uint32_t AutoBootStart;
 
    gTftp.bAutoErase = true;
    ALOG_R(gVerStr);
@@ -233,14 +238,8 @@ int main(int argc, char *argv[])
    // auto boot now
       ReBoot(gAutoBootAdr);
    }
-   else if(gAutoBoot == AUTOBOOT_DELAYED) {
-      while(ButtonPressed());
-      while(!ButtonPressed()) {
-         if(timer_now() > AUTO_BOOT_DELAY) {
-            ReBoot(gAutoBootAdr);
-         }
-      }
-   }
+   bAutoBootWait = gAutoBoot == AUTOBOOT_DELAYED;
+   AutoBootStart = sys_now();
 
    lwip_init();
    init_default_netif();
@@ -254,6 +253,20 @@ int main(int argc, char *argv[])
       }
       UpdateLEDs();
       pano_netif_poll();
+      if(bAutoBootWait) {
+      // a received command line or a new button press ends the wait for good
+         bool bPressed = ButtonPressed();
+
+         if(gHaveCommand || (bButtonReleased && bPressed)) {
+            bAutoBootWait = false;
+         }
+         else if(sys_now() - AutoBootStart > AUTO_BOOT_DELAY) {
+            ReBoot(gAutoBootAdr);
+         }
+         if(!bPressed) {
+            bButtonReleased = true;
+         }
+      }
       NewEthStatus = ETH_STATUS & (ETH_STATUS_LINK_UP | ETH_STATUS_LINK_SPEED);
       if(gEthStatus != NewEthStatus) {
          VLOG_R("Ethernet Status: 0x%x\n",ETH_STATUS);
@@ -348,7 +361,6 @@ void lwip_pano_assert(const char *msg, int line, const char *file)
  * Not implementing this function means you cannot use some modules (e.g. TCP
  * timestamps, internal timeouts for NO_SYS==1).
  */
-uint32_t sys_now(void);
 uint32_t sys_now(void)
 {
    static uint32_t LastTimerNow;
@@ -584,10 +596,16 @@ err_t TcpRecv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err)
          }
          if(*cp == 0xff) {
          // Skip telnet command
-            cp += 3;
-            i += 2;
-            if(i + 1 > p->len) {
-               ELOG("Internal error\n");
+            if(cp[1] == 0xec) {
+            // RFC 1184 EOF: dissconnect
+               ExitCmd(NULL);
+            }
+            else {
+               cp += 3;
+               i += 2;
+               if(i + 1 > p->len) {
+                  ELOG("Internal error\n");
+               }
             }
          }
          else {
@@ -603,6 +621,7 @@ err_t TcpRecv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err)
             }
             else if(*cp == '\r') {
                gInputReady = true;
+               gHaveCommand = true;
                gRxBuf[gRxCount] = 0;
             }
             else {
