@@ -6,7 +6,7 @@ Dec 8, 2026 · @skip
 
 Firmware now sets the Ethernet station MAC address at runtime through two new registers in the Ethernet AXI4-Lite bridge, `ETH_MAC0` and `ETH_MAC1`. Until now the address was a fixed parameter (`MAC_ADDRESS = 48'h5d1d70021c00`) built into the bitstream. So every board ran the same MAC, and changing it meant rebuilding the FPGA.
 
-The registers reset to the old parameter value, so a board whose firmware never writes them behaves as before. The loader firmware (`pano_ldr`) reads each board's factory MAC address from SPI flash at startup, falls back to the compiled-in default if none is found, and writes the result to the registers before the network interface comes up.
+The registers reset to the old parameter value, so a board whose firmware never writes them behaves as before. The loader firmware (`pano_ldr`) reads each board's factory MAC address from SPI flash at startup and writes it to the registers before the network interface comes up. If the factory block has no MAC, it uses the copy saved in its own settings block, then the compiled-in default. On first boot it also copies the factory board ID, chip ID, serial number and MAC into its settings block.
 
 ## Register map
 
@@ -54,7 +54,7 @@ LOG("ETH_MAC0: 0x%x ETH_MAC1: 0x%x\n",ETH_MAC0,ETH_MAC1);
 
 ### Factory MAC address
 
-The factory programs a data block into SPI flash with board-specific settings, including the MAC address ([Pano Data Block](https://github.com/tomverbeure/panologic-g2/wiki/Pano-Data-Block)). `GetFactoryMac()` in `main.c` runs right after `ParseDataBlock()` at startup and copies that address into `gOurMac`, so lwIP and the MAC registers both use it.
+The factory programs a data block into SPI flash with board-specific settings, including the MAC address ([Pano Data Block](https://github.com/tomverbeure/panologic-g2/wiki/Pano-Data-Block)). `GetFactoryInfo()` in `main.c` runs right after `ParseDataBlock()` at startup and reads the board ID, chip ID, serial number and MAC from it. The chosen MAC goes into `gOurMac`, so lwIP and the MAC registers both use it.
 
 The block is a list of 8-byte records, all fields big-endian: a 16-bit type, a 16-bit register number and a 32-bit value. It ends at a type of `0xffff`. The rev B board tested here starts:
 
@@ -63,16 +63,46 @@ The block is a list of 8-byte records, all fields big-endian: a 16-bit type, a 1
 | `0x00` | `0x1000` | `0x0000` | `0x08010000` | Board ID (G2 rev B) |
 | `0x08` | `0x1000` | `0x0011` | `0x02704366` | MAC lower 4 bytes |
 | `0x10` | `0x1000` | `0x0010` | `0x0000001c` | MAC upper 2 bytes |
-| `0x18`–`0x30` | `0x1000` | `0x0004`–`0x0007` | ASCII | Serial number, byte-swapped |
+| `0x18`–`0x30` | `0x1000` | `0x0004`–`0x0007` | ASCII | Serial number, 4 characters per register with their order reversed (`2711` for `1172`) |
 
-So this board's MAC is `00:1c:02:70:43:66`. The two values use the same layout as `ETH_MAC0` and `ETH_MAC1`.
+So this board's MAC is `00:1c:02:70:43:66` and its serial number `1172404366-2PLC0`. The two MAC values use the same layout as `ETH_MAC0` and `ETH_MAC1`. This board has no chip ID record (register `0x01`).
 
 - **Location.** `0x8c0000` on 16 MB flash (G2 rev B). The wiki gives both `0x6b0000` and `0x6c0000` for 8 MB flash (G2 rev C), so the firmware tries both in that order.
-- **Validation.** A block is accepted only if its first record is the board ID (type `0x1000`, register `0x00`) and it has both MAC records. The upper value must fit in 16 bits, and the address must be unicast and non-zero.
-- **Fallback.** If no block passes, `gOurMac` keeps the compiled-in `MAC_ADR` (`00:1c:02:70:1d:5d`).
-- **Buffer.** `ReadFactoryMac()` reads the first 256 bytes of the block into `gTemp`; the rev B block uses 232. `ParseDataBlock()` has already copied its settings out of `gTemp` by then.
+- **Validation.** A block is accepted only if its first record is the board ID (type `0x1000`, register `0x00`). Its MAC is used only if both MAC records are present, the upper value fits in 16 bits, and the address is unicast and non-zero (`IsValidMac()`).
+- **MAC order of preference.** The factory block's MAC; then `TAG_MAC` from the pano_ldr data block (below), if it is 6 bytes long and valid; then the compiled-in `MAC_ADR` (`00:1c:02:70:1d:5d`). The fallback applies both when no factory block is found and when it has no valid MAC.
+- **Buffer.** `ReadFactoryInfo()` reads the first 256 bytes of the block into `gTemp`; the rev B block uses 232. `ParseDataBlock()` has already copied its settings out of `gTemp` by then.
 
-The boot log names the address in use, for example `GetFactoryMac: factory MAC 00:1c:02:70:43:66 @ 0x8c0000` or `GetFactoryMac: no factory MAC found, using default`.
+The boot log names the source of the MAC:
+
+| Source | Boot log |
+| --- | --- |
+| Factory block | `GetFactoryInfo: factory MAC 00:1c:02:70:43:66 @ 0x8c0000` |
+| pano_ldr data block | `GetFactoryInfo: no factory data block found` (or `no factory MAC @ 0x8c0000`), then `UseLdrMac: pano_ldr MAC 00:1c:02:70:43:66` |
+| Default | The same first line, then `GetFactoryInfo: using default MAC` |
+
+### Copy into the pano_ldr data block
+
+The loader keeps its own settings (autoboot, boot address, TFTP server) in the last erase sector of flash, `0xfc0000` on a rev B. Entries are `<32 bit tag> <32 bit length> <data>`, little-endian, with each entry padded to a multiple of 4 bytes. `ParseDataBlock()` reads them at startup.
+
+When that block has no entries (`ParseDataBlock()` returns the start of the block), `GetFactoryInfo()` copies the factory values into it with `AddBoardInfo()`, one tag each. Only values found in the factory block are written. The new tags follow `TAG_TFTP_SRV`, so existing blocks still parse:
+
+| Tag | Value | Length | Contents |
+| --- | --- | --- | --- |
+| `TAG_BOARD_ID` | 449223 | 4 | Board ID, `uint32_t` |
+| `TAG_CHIP_ID` | 449224 | 4 | Chip ID, `uint32_t` |
+| `TAG_SN` | 449225 | 17 | Serial number in normal character order, NUL-terminated |
+| `TAG_MAC` | 449226 | 6 | MAC address, first byte on the wire first |
+
+The copy happens once, on the first boot with an empty block. `ParseDataBlock()` loads `TAG_MAC` into `gLdrMac`, which is the MAC fallback described above. The other three tags are saved but not read yet. On the rev B board tested, the copy wrote:
+
+```
+00fc0000  c7 da 06 00 04 00 00 00 00 00 01 08 c9 da 06 00
+00fc0010  11 00 00 00 31 31 37 32 34 30 34 33 36 36 2d 32
+00fc0020  50 4c 43 30 00 ff ff ff ca da 06 00 06 00 00 00
+00fc0030  00 1c 02 70 43 66 ff ff ff ff ff ff ff ff ff ff
+```
+
+That is `TAG_BOARD_ID` `0x08010000`, `TAG_SN` `"1172404366-2PLC0"` and `TAG_MAC` `00:1c:02:70:43:66`. There is no `TAG_CHIP_ID`, because the factory block has no chip ID record.
 
 ## Constraints and risks
 
@@ -89,9 +119,11 @@ Tested on a rev B Pano G2 on Dec 8, 2026: with the default MAC the loader boots,
 - [x] FPGA synthesis, place and route and bitstream generation complete
 - [x] On hardware with the default MAC, the boot log shows `ETH_MAC0: 0x2701d5d ETH_MAC1: 0x1c` (needs DEBUG_LOGGING)
 - [x] The loader gets a DHCP address and answers ping at the default MAC address
-- [x] With the firmware loaded into RAM, the loader logs `GetFactoryMac: factory MAC 00:1c:02:70:43:66 @ 0x8c0000` and `ETH_MAC0: 0x2704366 ETH_MAC1: 0x1c`, gets a DHCP address, and the host's ARP table shows `00:1c:02:70:43:66`
+- [x] With the firmware loaded into RAM, the loader logs `GetFactoryInfo: factory MAC 00:1c:02:70:43:66 @ 0x8c0000` and `ETH_MAC0: 0x2704366 ETH_MAC1: 0x1c`, gets a DHCP address, and the host's ARP table shows `00:1c:02:70:43:66`
 - [ ] Factory MAC on a G2 rev C (8 MB flash, `0x6b0000` or `0x6c0000`)
-- [ ] Fallback to the default MAC when no factory data block is found
+- [x] With the pano_ldr data block erased, the loader logs `data block empty, copying factory info` and writes `TAG_BOARD_ID`, `TAG_SN` and `TAG_MAC` (dump above); with entries in the block it writes nothing
+- [x] With a test build that looks for the factory block at a blank address (`0x8c0100`), the loader logs `no factory data block found` and `UseLdrMac: pano_ldr MAC 00:1c:02:70:43:66`, and gets a DHCP address
+- [ ] Fallback to the default MAC when neither the factory block nor the pano_ldr data block has a MAC
 - [ ] Multiboot into an application still works with the 10 MHz ICAP clock
 
 ## Timing
