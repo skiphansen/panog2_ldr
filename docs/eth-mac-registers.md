@@ -6,7 +6,7 @@ Dec 8, 2026 · @skip
 
 Firmware now sets the Ethernet station MAC address at runtime through two new registers in the Ethernet AXI4-Lite bridge, `ETH_MAC0` and `ETH_MAC1`. Until now the address was a fixed parameter (`MAC_ADDRESS = 48'h5d1d70021c00`) built into the bitstream. So every board ran the same MAC, and changing it meant rebuilding the FPGA.
 
-The registers reset to the old parameter value, so a board whose firmware never writes them behaves as before. The loader firmware (`pano_ldr`) now writes its `gOurMac` value to the registers before the network interface comes up. This is the hook for a later change that reads each board's real MAC from its config block or flash.
+The registers reset to the old parameter value, so a board whose firmware never writes them behaves as before. The loader firmware (`pano_ldr`) reads each board's factory MAC address from SPI flash at startup, falls back to the compiled-in default if none is found, and writes the result to the registers before the network interface comes up.
 
 ## Register map
 
@@ -52,22 +52,46 @@ LOG("ETH_MAC0: 0x%x ETH_MAC1: 0x%x\n",ETH_MAC0,ETH_MAC1);
 
 `netif_add()` calls this function before the interface is set up, so no frames are in flight while the address changes.
 
+### Factory MAC address
+
+The factory programs a data block into SPI flash with board-specific settings, including the MAC address ([Pano Data Block](https://github.com/tomverbeure/panologic-g2/wiki/Pano-Data-Block)). `GetFactoryMac()` in `main.c` runs right after `ParseDataBlock()` at startup and copies that address into `gOurMac`, so lwIP and the MAC registers both use it.
+
+The block is a list of 8-byte records, all fields big-endian: a 16-bit type, a 16-bit register number and a 32-bit value. It ends at a type of `0xffff`. The rev B board tested here starts:
+
+| Offset | Type | Register | Value | Meaning |
+| --- | --- | --- | --- | --- |
+| `0x00` | `0x1000` | `0x0000` | `0x08010000` | Board ID (G2 rev B) |
+| `0x08` | `0x1000` | `0x0011` | `0x02704366` | MAC lower 4 bytes |
+| `0x10` | `0x1000` | `0x0010` | `0x0000001c` | MAC upper 2 bytes |
+| `0x18`–`0x30` | `0x1000` | `0x0004`–`0x0007` | ASCII | Serial number, byte-swapped |
+
+So this board's MAC is `00:1c:02:70:43:66`. The two values use the same layout as `ETH_MAC0` and `ETH_MAC1`.
+
+- **Location.** `0x8c0000` on 16 MB flash (G2 rev B). The wiki gives both `0x6b0000` and `0x6c0000` for 8 MB flash (G2 rev C), so the firmware tries both in that order.
+- **Validation.** A block is accepted only if its first record is the board ID (type `0x1000`, register `0x00`) and it has both MAC records. The upper value must fit in 16 bits, and the address must be unicast and non-zero.
+- **Fallback.** If no block passes, `gOurMac` keeps the compiled-in `MAC_ADR` (`00:1c:02:70:1d:5d`).
+- **Buffer.** `ReadFactoryMac()` reads the first 256 bytes of the block into `gTemp`; the rev B block uses 232. `ParseDataBlock()` has already copied its settings out of `gTemp` by then.
+
+The boot log names the address in use, for example `GetFactoryMac: factory MAC 00:1c:02:70:43:66 @ 0x8c0000` or `GetFactoryMac: no factory MAC found, using default`.
+
 ## Constraints and risks
 
-- **The MAC is quasi-static.** `mac_address_q` lives in the 32 MHz bus clock domain. `framing.vhd` reads it in the MII clock domain with no synchronizer. Writing it while frames are moving could put a mixed old/new address on a TX frame or make the RX filter drop a frame. The core's original comment says the MAC "must not change after reset is deasserted". The design relaxes that to "change only while idle", and firmware meets it by writing before the interface comes up.
+- **The MAC is quasi-static.** `mac_address_q` lives in the 40 MHz bus clock domain. `framing.vhd` reads it in the MII clock domain with no synchronizer. Writing it while frames are moving could put a mixed old/new address on a TX frame or make the RX filter drop a frame. The core's original comment says the MAC "must not change after reset is deasserted". The design relaxes that to "change only while idle", and firmware meets it by writing before the interface comes up.
 - **Full-word writes only.** The bridge ignores `wstrb`, like the other registers in this block. Byte or halfword stores to `ETH_MAC0`/`ETH_MAC1` write the whole register with whatever the bus carries in the other lanes.
 - **Two writes are not atomic.** Between the `ETH_MAC0` and `ETH_MAC1` writes the hardware holds a mix of old and new bytes. This is harmless under the idle rule above.
 - **Resource cost.** 48 flip-flops plus two read-mux cases.
 
 ## Verification
 
-Tested on a rev B Pano G2 on Dec 8, 2026: the loader boots, logs `ETH_MAC0: 0x2701d5d ETH_MAC1: 0x1c`, brings the link up at 1000BaseT, gets an address from DHCP, and answers ping with no loss.
+Tested on a rev B Pano G2 on Dec 8, 2026: with the default MAC the loader boots, logs `ETH_MAC0: 0x2701d5d ETH_MAC1: 0x1c`, brings the link up at 1000BaseT, gets an address from DHCP, and answers ping with no loss.
 
 - [x] Firmware (`fw/pano_ldr`) builds cleanly with the new header and `main.c` change
 - [x] FPGA synthesis, place and route and bitstream generation complete
-- [x] On hardware, the boot log shows `ETH_MAC0: 0x2701d5d ETH_MAC1: 0x1c` (needs DEBUG_LOGGING)
+- [x] On hardware with the default MAC, the boot log shows `ETH_MAC0: 0x2701d5d ETH_MAC1: 0x1c` (needs DEBUG_LOGGING)
 - [x] The loader gets a DHCP address and answers ping at the default MAC address
-- [ ] Change `MAC_ADR`, rebuild the firmware, and confirm `arp -a` on the host shows the new address
+- [x] With the firmware loaded into RAM, the loader logs `GetFactoryMac: factory MAC 00:1c:02:70:43:66 @ 0x8c0000` and `ETH_MAC0: 0x2704366 ETH_MAC1: 0x1c`, gets a DHCP address, and the host's ARP table shows `00:1c:02:70:43:66`
+- [ ] Factory MAC on a G2 rev C (8 MB flash, `0x6b0000` or `0x6c0000`)
+- [ ] Fallback to the default MAC when no factory data block is found
 - [ ] Multiboot into an application still works with the 10 MHz ICAP clock
 
 ## Timing
@@ -88,5 +112,5 @@ Two Ethernet RX constraints still fail; both did before this change:
 
 ## Follow-ups
 
-- Read the per-board MAC from the Pano's config data (`CFG_REG_MAC_MSB`/`CFG_REG_MAC_LSB` in `main.c` suggest where it lives) instead of the compiled-in `MAC_ADR`.
-- Regenerate `prebuilt/pano-g2.bit` and `prebuilt/pano-g2-c.bit` once the hardware tests pass.
+- Confirm the factory data block address on a G2 rev C and drop the address that is wrong.
+- Rebuild `pano-g2.bit` and `pano-g2-c.bit` so the firmware built into them has factory MAC support; so far it has only run loaded into RAM.
