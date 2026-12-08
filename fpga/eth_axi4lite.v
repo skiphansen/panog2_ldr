@@ -40,7 +40,7 @@ module eth_axi4lite
 //-----------------------------------------------------------------
 (
     // axi4 Inputs
-     input          clk_i   // 32 Mhz
+     input          clk_i   // 40 MHz
     ,input          rst_i
     ,input          cfg_awvalid_i
     ,input  [31:0]  cfg_awaddr_i
@@ -303,7 +303,7 @@ assign cfg_bresp_o  = 2'b0;
 
 ethernet_with_fifos 
 #(
-    .MIIM_CLOCK_DIVIDER(13) // 32Mhz / 13 = about 2.5 Mhz
+    .MIIM_CLOCK_DIVIDER(18) // 40 MHz / 18 = 2.22 MHz MDC (IEEE limit is 2.5 MHz)
 )
 eth_u (
  // Unbuffered 125 MHz clock input

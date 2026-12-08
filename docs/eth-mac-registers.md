@@ -77,6 +77,8 @@ The design failed timing before this change (score 1,995,410), and the new CPU-t
 - `fpga/top_g2.ucf` marks paths between the CPU clock (`clk50`, 40 MHz) and the Ethernet TX/RX clocks as TIG. These crossings go through the core's independent-clock FIFOs and synchronizers, or carry quasi-static signals such as the MAC address. With them excluded, the CPU clock and the Ethernet TX clock both meet timing.
 - `fpga/top.v` lowers the multiboot ICAP clock from 20 MHz to 10 MHz (PLL `CLKOUT1_DIVIDE` 30 to 60); the Spartan-6 ICAP limit is 12 MHz.
 
+Two related clock fixes: `CPU_KHZ` in `project.mk` is now 40000 to match the 40 MHz CPU clock (it was 50000, so firmware delays ran 25% long), and `MIIM_CLOCK_DIVIDER` is now 18, giving a 2.22 MHz MDC (13 gave 3.08 MHz, above the 2.5 MHz IEEE limit).
+
 Two Ethernet RX constraints still fail; both did before this change:
 
 | Constraint | Worst slack | Note |
@@ -88,5 +90,3 @@ Two Ethernet RX constraints still fail; both did before this change:
 
 - Read the per-board MAC from the Pano's config data (`CFG_REG_MAC_MSB`/`CFG_REG_MAC_LSB` in `main.c` suggest where it lives) instead of the compiled-in `MAC_ADR`.
 - Regenerate `prebuilt/pano-g2.bit` and `prebuilt/pano-g2-c.bit` once the hardware tests pass.
-- Set `CPU_KHZ` in `project.mk` to 40000 to match the 40 MHz CPU clock (it is 50000 today).
-- Raise `MIIM_CLOCK_DIVIDER` so MDC stays under 2.5 MHz at 40 MHz (13 gives about 3.1 MHz).

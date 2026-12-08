@@ -8,7 +8,7 @@ BASE_ADDRESS  = 0x0
 MEM_SIZE     = 131072
 
 # hardware defines
-CPU_KHZ       = 50000
+CPU_KHZ       = 40000
 EXTRA_CFLAGS += -DCPU_KHZ=$(CPU_KHZ)
 
 # UART driver
