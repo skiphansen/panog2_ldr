@@ -165,6 +165,7 @@ bool CheckEmpty(uint32_t Adr,uint32_t PageSize,uint32_t EraseSize);
 int TftpTranserWait(tftp_ldr_internal *p);
 int FlashInternal(char *CmdLine,bool bAutoErase);
 uint32_t ParseDataBlock(void);
+void GetFactoryMac(void);
 void AddBoardInfo(Tag_t Tag,size_t Len,void *TagData);
 int ButtonPressed(void);
 void ReBoot(uint32_t SpiAdr);
@@ -234,6 +235,7 @@ int main(int argc, char *argv[])
    spi_chip_init();
 
    ParseDataBlock();
+   GetFactoryMac();
    if(gAutoBoot == AUTOBOOT_ON && !ButtonPressed()) {
    // auto boot now
       ReBoot(gAutoBootAdr);
@@ -1455,6 +1457,115 @@ uint32_t ParseDataBlock()
    }
 
    return Ret;
+}
+
+// Factory data block, see
+// https://github.com/tomverbeure/panologic-g2/wiki/Pano-Data-Block
+// 8 byte records, all fields big-endian:
+//   <16 bit type> <16 bit register> <32 bit value>
+// The block starts with the board ID record and ends at a type of 0xffff.
+// Register 0x10 holds the upper 2 bytes of the MAC, 0x11 the lower 4, e.g.
+// 00:1c:02:70:43:66 is stored as 0x0000001c and 0x02704366.
+#define FACTORY_TYPE_CFG_WR      0x1000
+#define FACTORY_REG_BRD_ID       0x00
+#define FACTORY_REG_MAC_UPPER    0x10
+#define FACTORY_REG_MAC_LOWER    0x11
+#define FACTORY_BLOCK_LEN        256   // 232 bytes are used on a rev B, <= sizeof(gTemp)
+
+#define BE16(p) (((uint16_t) (p)[0] << 8) | (p)[1])
+#define BE32(p) (((uint32_t) (p)[0] << 24) | ((uint32_t) (p)[1] << 16) | \
+                 ((uint32_t) (p)[2] << 8) | (p)[3])
+
+// Check that a factory data block is at Adr and read the MAC from it.
+// Returns true and fills Mac[] if both MAC records were found.
+// Uses gTemp as the read buffer.
+static bool ReadFactoryMac(uint32_t Adr,uint8_t *Mac)
+{
+   uint8_t *Buf = (uint8_t *) gTemp;
+   uint8_t *p;
+   uint16_t Type;
+   uint16_t Register;
+   uint32_t Value;
+   uint32_t Upper = 0;
+   uint32_t Lower = 0;
+   bool bHaveUpper = false;
+   bool bHaveLower = false;
+
+   spi_read(Adr,Buf,FACTORY_BLOCK_LEN);
+
+// The first record must be the board ID
+   if(BE16(&Buf[0]) != FACTORY_TYPE_CFG_WR || BE16(&Buf[2]) != FACTORY_REG_BRD_ID) {
+      return false;
+   }
+
+   for(p = Buf; p < &Buf[FACTORY_BLOCK_LEN]; p += 8) {
+      Type = BE16(p);
+      if(Type == 0xffff) {
+         break;
+      }
+      Register = BE16(p + 2);
+      Value = BE32(p + 4);
+      if(Type == FACTORY_TYPE_CFG_WR && Register == FACTORY_REG_MAC_UPPER) {
+         Upper = Value;
+         bHaveUpper = true;
+      }
+      else if(Type == FACTORY_TYPE_CFG_WR && Register == FACTORY_REG_MAC_LOWER) {
+         Lower = Value;
+         bHaveLower = true;
+      }
+   }
+
+   if(!bHaveUpper || !bHaveLower || Upper > 0xffff) {
+      return false;
+   }
+
+   Mac[0] = (uint8_t) (Upper >> 8);
+   Mac[1] = (uint8_t) Upper;
+   Mac[2] = (uint8_t) (Lower >> 24);
+   Mac[3] = (uint8_t) (Lower >> 16);
+   Mac[4] = (uint8_t) (Lower >> 8);
+   Mac[5] = (uint8_t) Lower;
+
+// Reject multicast and all zero addresses
+   if((Mac[0] & 1) || (Mac[0] | Mac[1] | Mac[2] | Mac[3] | Mac[4] | Mac[5]) == 0) {
+      return false;
+   }
+
+   return true;
+}
+
+// Replace the default MAC address in gOurMac with the one programmed into
+// flash at the factory, if there is one.
+void GetFactoryMac()
+{
+// The G2 rev B (16 MB flash) keeps it at 0x8c0000. The wiki gives both
+// 0x6b0000 and 0x6c0000 for the G2 rev C (8 MB flash), so try both.
+   static const uint32_t RevBAdr[] = {0x8c0000};
+   static const uint32_t RevCAdr[] = {0x6b0000,0x6c0000};
+   const FlashInfo_t *pInfo = spi_get_flashinfo();
+   const uint32_t *pAdr;
+   int Count;
+   uint8_t Mac[ETH_HWADDR_LEN];
+   int i;
+
+   if(pInfo->FlashSize == 16 * 1024 * 1024) {
+      pAdr = RevBAdr;
+      Count = sizeof(RevBAdr) / sizeof(RevBAdr[0]);
+   }
+   else {
+      pAdr = RevCAdr;
+      Count = sizeof(RevCAdr) / sizeof(RevCAdr[0]);
+   }
+
+   for(i = 0; i < Count; i++) {
+      if(ReadFactoryMac(pAdr[i],Mac)) {
+         memcpy(gOurMac,Mac,ETH_HWADDR_LEN);
+         ALOG("factory MAC %02x:%02x:%02x:%02x:%02x:%02x @ 0x%lx\n",
+              Mac[0],Mac[1],Mac[2],Mac[3],Mac[4],Mac[5],pAdr[i]);
+         return;
+      }
+   }
+   ALOG("no factory MAC found, using default\n");
 }
 
 void AddBoardInfo(Tag_t Tag,size_t Len,void *TagData)
