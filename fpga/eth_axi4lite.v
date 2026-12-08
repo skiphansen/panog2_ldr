@@ -127,7 +127,7 @@ else if (cfg_awvalid_i && cfg_awready_o)
     wr_addr_q <= cfg_awaddr_i[7:0];
 
 wire [7:0] wr_addr_w = awvalid_q ? wr_addr_q : cfg_awaddr_i[7:0];
-wire [47:0] mac_address = MAC_ADDRESS;
+reg [47:0] mac_address_q;
 wire rx_reset;
 wire rx_empty;
 reg rx_rd_en;
@@ -181,6 +181,22 @@ assign tx_data = wr_data_q[`ETH_TX_DATA_R];
 
 
 //-----------------------------------------------------------------
+// Registers ETH_MAC0 (MAC bytes 0-3) / ETH_MAC1 (MAC bytes 4-5)
+// Byte 0 (first octet on the wire) is in bits 7:0 of ETH_MAC0.
+//-----------------------------------------------------------------
+// Write data for this cycle: wr_data_q only holds it when the data
+// phase was accepted in an earlier cycle.
+wire [31:0] wr_data_w = wvalid_q ? wr_data_q : cfg_wdata_i;
+
+always @ (posedge clk_i or posedge rst_i)
+if (rst_i)
+    mac_address_q <= MAC_ADDRESS;
+else if (write_en_w && (wr_addr_w[7:0] == `ETH_MAC0))
+    mac_address_q[31:0]  <= wr_data_w[`ETH_MAC0_DATA_R];
+else if (write_en_w && (wr_addr_w[7:0] == `ETH_MAC1))
+    mac_address_q[47:32] <= wr_data_w[`ETH_MAC1_DATA_R];
+
+//-----------------------------------------------------------------
 // Register ETH_status
 //-----------------------------------------------------------------
 reg eth_status_wr_q;
@@ -218,6 +234,14 @@ begin
         data_r[`ETH_STATUS_TXRESET_R] = tx_reset;
         data_r[`ETH_STATUS_LINK_UP_R] = link_up;
         data_r[`ETH_STATUS_LINK_SPEED_R] = link_speed;
+    end
+    `ETH_MAC0:
+    begin
+        data_r[`ETH_MAC0_DATA_R] = mac_address_q[31:0];
+    end
+    `ETH_MAC1:
+    begin
+        data_r[`ETH_MAC1_DATA_R] = mac_address_q[47:32];
     end
     default :
         data_r = 32'b0;
@@ -278,9 +302,10 @@ eth_u (
     .clock_125_i(clock_125_i)
  // Asynchronous reset
     ,.reset_i(rst_i)
- // MAC address of this station
- // Must not change after reset is deasserted
-    ,.mac_address_i(mac_address)
+ // MAC address of this station, set via ETH_MAC0/ETH_MAC1.
+ // Not synchronized to the MII clock domain: only change it while
+ // there is no traffic (e.g. before the network interface is brought up).
+    ,.mac_address_i(mac_address_q)
 
  // MII (Media-independent interface)
     ,.mii_tx_clk_i(mii_tx_clk_i)

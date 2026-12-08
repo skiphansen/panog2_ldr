@@ -73,6 +73,15 @@
 
 
 
+`define ETH_MAC0    8'hc
+
+    `define ETH_MAC0_DATA_R  31:0
+
+`define ETH_MAC1    8'h10
+
+    `define ETH_MAC1_DATA_R  15:0
+
+
 // Speed constants
 `define SPEED_1000MBPS      2'b10
 `define SPEED_100MBPS       2'b01
