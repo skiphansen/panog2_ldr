@@ -26,3 +26,17 @@ NET "pano_button"           LOC = H12 | IOSTANDARD = LVCMOS33 | PULLUP;
 #NET "codec_scl" LOC = U17 | IOSTANDARD = LVCMOS33;
 #NET "codec_sda" LOC = AB17 | IOSTANDARD = LVCMOS33;
 
+
+# Clock domain crossings between the CPU clock (clk50, 40 MHz) and the
+# Ethernet MAC clocks. In GMII mode the TX clock and clk50 are both derived
+# from SYSCLK, so the tools treat these crossings as synchronous paths.
+# They are not: data crosses through independent-clock FIFOs, handshake
+# synchronizers (single_signal_synchronizer) or quasi-static signals
+# (mac_address_q, speed). Exclude them from timing analysis.
+NET "clk50" TNM_NET = "tnm_cpu_clk";
+NET "u_top/u_eth/eth_u/mac_tx_clock" TNM_NET = "tnm_mac_tx_clk";
+NET "u_top/u_eth/eth_u/mac_rx_clock" TNM_NET = "tnm_mac_rx_clk";
+TIMESPEC "TS_cpu_to_mac_tx" = FROM "tnm_cpu_clk" TO "tnm_mac_tx_clk" TIG;
+TIMESPEC "TS_mac_tx_to_cpu" = FROM "tnm_mac_tx_clk" TO "tnm_cpu_clk" TIG;
+TIMESPEC "TS_cpu_to_mac_rx" = FROM "tnm_cpu_clk" TO "tnm_mac_rx_clk" TIG;
+TIMESPEC "TS_mac_rx_to_cpu" = FROM "tnm_mac_rx_clk" TO "tnm_cpu_clk" TIG;

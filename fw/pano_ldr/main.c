@@ -396,13 +396,14 @@ err_t pano_netif_init(struct netif *netif)
    memcpy(netif->hwaddr,gOurMac,ETH_HWADDR_LEN);
    netif->hwaddr_len = ETH_HWADDR_LEN;
 
-// Program the MAC's station address (byte 0 = first octet on the wire).
+// Program the MAC's station address in canonical order: for
+// 00:1c:02:70:1d:5d, ETH_MAC0 = 0x02701d5d and ETH_MAC1 = 0x001c.
 // Done here, before the interface is up, since the MAC must not change
 // while traffic is flowing.
-   ETH_MAC0 = gOurMac[0] | (gOurMac[1] << 8) | (gOurMac[2] << 16) |
-              ((uint32_t) gOurMac[3] << 24);
-   ETH_MAC1 = gOurMac[4] | (gOurMac[5] << 8);
-   VLOG("ETH_MAC0: 0x%x ETH_MAC1: 0x%x\n",ETH_MAC0,ETH_MAC1);
+   ETH_MAC0 = ((uint32_t) gOurMac[2] << 24) | (gOurMac[3] << 16) |
+              (gOurMac[4] << 8) | gOurMac[5];
+   ETH_MAC1 = (gOurMac[0] << 8) | gOurMac[1];
+   LOG("ETH_MAC0: 0x%x ETH_MAC1: 0x%x\n",ETH_MAC0,ETH_MAC1);
 
    return ERR_OK;
 }

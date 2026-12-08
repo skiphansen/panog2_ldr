@@ -31,8 +31,9 @@ module eth_axi4lite
 // Params
 //-----------------------------------------------------------------
 #(
-// Change this if you like, this was copied from the label on one of Skip's G2s
-    parameter MAC_ADDRESS = 48'h5d1d70021c00
+// Reset value of the MAC address, in canonical order (first octet on the
+// wire in bits 47:40). Copied from the label on one of Skip's G2s.
+    parameter MAC_ADDRESS = 48'h001c02701d5d
 )
 //-----------------------------------------------------------------
 // Ports
@@ -181,8 +182,9 @@ assign tx_data = wr_data_q[`ETH_TX_DATA_R];
 
 
 //-----------------------------------------------------------------
-// Registers ETH_MAC0 (MAC bytes 0-3) / ETH_MAC1 (MAC bytes 4-5)
-// Byte 0 (first octet on the wire) is in bits 7:0 of ETH_MAC0.
+// Registers ETH_MAC0 (lower 4 bytes) / ETH_MAC1 (upper 2 bytes)
+// mac_address_q holds the address in canonical order: for 00:1c:02:70:1d:5d
+// it is 48'h001c02701d5d, so ETH_MAC0 = 0x02701d5d and ETH_MAC1 = 0x001c.
 //-----------------------------------------------------------------
 // Write data for this cycle: wr_data_q only holds it when the data
 // phase was accepted in an earlier cycle.
@@ -195,6 +197,12 @@ else if (write_en_w && (wr_addr_w[7:0] == `ETH_MAC0))
     mac_address_q[31:0]  <= wr_data_w[`ETH_MAC0_DATA_R];
 else if (write_en_w && (wr_addr_w[7:0] == `ETH_MAC1))
     mac_address_q[47:32] <= wr_data_w[`ETH_MAC1_DATA_R];
+
+// The core wants the first octet on the wire in bits 7:0
+// (see reverse_bytes in ethernet_types.vhd), so reverse the byte order.
+wire [47:0] mac_address_core_w = {mac_address_q[7:0],   mac_address_q[15:8],
+                                  mac_address_q[23:16], mac_address_q[31:24],
+                                  mac_address_q[39:32], mac_address_q[47:40]};
 
 //-----------------------------------------------------------------
 // Register ETH_status
@@ -305,7 +313,7 @@ eth_u (
  // MAC address of this station, set via ETH_MAC0/ETH_MAC1.
  // Not synchronized to the MII clock domain: only change it while
  // there is no traffic (e.g. before the network interface is brought up).
-    ,.mac_address_i(mac_address_q)
+    ,.mac_address_i(mac_address_core_w)
 
  // MII (Media-independent interface)
     ,.mii_tx_clk_i(mii_tx_clk_i)

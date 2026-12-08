@@ -64,7 +64,10 @@ PLL_BASE
       .CLKOUT0_DIVIDE         (15),
       .CLKOUT0_DUTY_CYCLE     (0.500),
       .CLKOUT0_PHASE          (0.000),
-      .CLKOUT1_DIVIDE         (30),
+      // 600 MHz VCO / 60 = 10 MHz for the multiboot ICAP. The Spartan-6
+      // ICAP is limited to 12 MHz (Tcapper); 10 MHz keeps clk20's edges
+      // aligned with clk50 (40 MHz). The net names predate this change.
+      .CLKOUT1_DIVIDE         (60),
       .CLKOUT1_DUTY_CYCLE     (0.500),
       .CLKOUT1_PHASE          (0.000)
     )

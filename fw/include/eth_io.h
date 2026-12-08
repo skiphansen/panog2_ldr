@@ -4,8 +4,8 @@
 #define ETH_RX_OFFSET         0x0
 #define ETH_TX_OFFSET         0x4
 #define ETH_STATUS_OFFSET     0x8
-#define ETH_MAC0_OFFSET       0xc    // MAC bytes 0-3, byte 0 in bits 7:0
-#define ETH_MAC1_OFFSET       0x10   // MAC bytes 4-5 in bits 15:0
+#define ETH_MAC0_OFFSET       0xc    // MAC lower 4 bytes, e.g. 0x02701d5d
+#define ETH_MAC1_OFFSET       0x10   // MAC upper 2 bytes, e.g. 0x001c
 
 #define ETH_STATUS_TXRESET      (1 << 0)
 #define ETH_STATUS_RXRESET      (1 << 1)
