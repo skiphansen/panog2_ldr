@@ -67,7 +67,12 @@
 typedef enum {
    TAG_AUTO_BOOT = 449220, // A random number of no significance
    TAG_AUTO_BOOT_ADR,
-   TAG_TFTP_SRV
+   TAG_TFTP_SRV,
+// Copied from the factory data block when the pano_ldr data block is empty
+   TAG_BOARD_ID,        // uint32_t
+   TAG_CHIP_ID,         // uint32_t
+   TAG_SN,              // NUL terminated serial number string
+   TAG_MAC              // 6 byte MAC address, first byte on the wire first
 } Tag_t;
 
 
@@ -130,6 +135,9 @@ int gRxCount;
 uint8_t gRxBuf[RX_BUF_LEN];
 
 uint8_t gOurMac[] = {MAC_ADR};
+// MAC address from TAG_MAC in the pano_ldr data block, if bHaveLdrMac
+uint8_t gLdrMac[ETH_HWADDR_LEN];
+bool gbHaveLdrMac;
 struct netif gNetif;
 struct tcp_pcb *gTCP_pcb;
 bool gSendWelcome;
@@ -165,7 +173,7 @@ bool CheckEmpty(uint32_t Adr,uint32_t PageSize,uint32_t EraseSize);
 int TftpTranserWait(tftp_ldr_internal *p);
 int FlashInternal(char *CmdLine,bool bAutoErase);
 uint32_t ParseDataBlock(void);
-void GetFactoryMac(void);
+void GetFactoryInfo(bool bLdrBlockEmpty);
 void AddBoardInfo(Tag_t Tag,size_t Len,void *TagData);
 int ButtonPressed(void);
 void ReBoot(uint32_t SpiAdr);
@@ -234,8 +242,13 @@ int main(int argc, char *argv[])
    spi_init(CONFIG_SPILITE_BASE);
    spi_chip_init();
 
-   ParseDataBlock();
-   GetFactoryMac();
+   {
+      const FlashInfo_t *pFlash = spi_get_flashinfo();
+   // ParseDataBlock() returns the start of the block when it has no entries
+      bool bLdrBlockEmpty =
+         ParseDataBlock() == pFlash->FlashSize - pFlash->EraseSize;
+      GetFactoryInfo(bLdrBlockEmpty);
+   }
    if(gAutoBoot == AUTOBOOT_ON && !ButtonPressed()) {
    // auto boot now
       ReBoot(gAutoBootAdr);
@@ -1399,9 +1412,12 @@ uint32_t ParseDataBlock()
    uint32_t *pU32 = (uint32_t *) gTemp;
    uint32_t Tag;
    uint32_t ValueLen;
+   uint32_t TagLen;
    void *pValue;
    const FlashInfo_t *p = spi_get_flashinfo();
    uint32_t Ret = 0;
+
+   gbHaveLdrMac = false;
 
    do {
       DataPageOffset = p->FlashSize - p->EraseSize;
@@ -1411,6 +1427,7 @@ uint32_t ParseDataBlock()
       while((Tag = *pU32) != 0xffffffff) {
          pU32++;
          ValueLen = *pU32++;
+         TagLen = ValueLen;
          pValue = pU32;
          LOG("Tag %ld Len %ld\n",Tag,ValueLen);
          if((ValueLen & 0x3) != 0) {
@@ -1437,6 +1454,13 @@ uint32_t ParseDataBlock()
 
             case TAG_TFTP_SRV:
                gTftp.ServerIP.addr = *((uint32_t *) pValue);
+               break;
+
+            case TAG_MAC:
+               if(TagLen == ETH_HWADDR_LEN) {
+                  memcpy(gLdrMac,pValue,ETH_HWADDR_LEN);
+                  gbHaveLdrMac = true;
+               }
                break;
 
             default:
@@ -1466,23 +1490,50 @@ uint32_t ParseDataBlock()
 // The block starts with the board ID record and ends at a type of 0xffff.
 // Register 0x10 holds the upper 2 bytes of the MAC, 0x11 the lower 4, e.g.
 // 00:1c:02:70:43:66 is stored as 0x0000001c and 0x02704366.
+// Registers 0x04 - 0x07 hold the 16 character ASCII serial number, with the
+// bytes of each register reversed ("2711" for "1172").
 #define FACTORY_TYPE_CFG_WR      0x1000
 #define FACTORY_REG_BRD_ID       0x00
+#define FACTORY_REG_CHIP_ID      0x01
+#define FACTORY_REG_SN_FIRST     0x04
+#define FACTORY_REG_SN_LAST      0x07
 #define FACTORY_REG_MAC_UPPER    0x10
 #define FACTORY_REG_MAC_LOWER    0x11
 #define FACTORY_BLOCK_LEN        256   // 232 bytes are used on a rev B, <= sizeof(gTemp)
+#define FACTORY_SN_LEN           16
 
 #define BE16(p) (((uint16_t) (p)[0] << 8) | (p)[1])
 #define BE32(p) (((uint32_t) (p)[0] << 24) | ((uint32_t) (p)[1] << 16) | \
                  ((uint32_t) (p)[2] << 8) | (p)[3])
 
-// Check that a factory data block is at Adr and read the MAC from it.
-// Returns true and fills Mac[] if both MAC records were found.
-// Uses gTemp as the read buffer.
-static bool ReadFactoryMac(uint32_t Adr,uint8_t *Mac)
+typedef struct {
+   uint32_t Adr;                    // flash address of the factory block
+   uint32_t BoardId;
+   uint32_t ChipId;
+   char Sn[FACTORY_SN_LEN + 1];     // NUL terminated
+   uint8_t Mac[ETH_HWADDR_LEN];
+   bool bHaveBoardId;
+   bool bHaveChipId;
+   bool bHaveSn;
+   bool bHaveMac;
+} FactoryInfo_t;
+
+// A station MAC address must be unicast and not all zero
+static bool IsValidMac(const uint8_t *Mac)
+{
+   return !(Mac[0] & 1) &&
+          (Mac[0] | Mac[1] | Mac[2] | Mac[3] | Mac[4] | Mac[5]) != 0;
+}
+
+// Check that a factory data block is at Adr and read the board ID, chip ID,
+// serial number and MAC address from it. Returns false if there is no
+// factory block at Adr, otherwise true with the bHave* flags set for the
+// values that were found. Uses gTemp as the read buffer.
+static bool ReadFactoryInfo(uint32_t Adr,FactoryInfo_t *pInfo)
 {
    uint8_t *Buf = (uint8_t *) gTemp;
    uint8_t *p;
+   uint8_t *pSn;
    uint16_t Type;
    uint16_t Register;
    uint32_t Value;
@@ -1490,65 +1541,114 @@ static bool ReadFactoryMac(uint32_t Adr,uint8_t *Mac)
    uint32_t Lower = 0;
    bool bHaveUpper = false;
    bool bHaveLower = false;
+   int SnRegs = 0;
+   uint8_t *Mac = pInfo->Mac;
 
+   memset(pInfo,0,sizeof(*pInfo));
    spi_read(Adr,Buf,FACTORY_BLOCK_LEN);
 
 // The first record must be the board ID
    if(BE16(&Buf[0]) != FACTORY_TYPE_CFG_WR || BE16(&Buf[2]) != FACTORY_REG_BRD_ID) {
       return false;
    }
+   pInfo->Adr = Adr;
 
    for(p = Buf; p < &Buf[FACTORY_BLOCK_LEN]; p += 8) {
       Type = BE16(p);
       if(Type == 0xffff) {
          break;
       }
+      if(Type != FACTORY_TYPE_CFG_WR) {
+         continue;
+      }
       Register = BE16(p + 2);
       Value = BE32(p + 4);
-      if(Type == FACTORY_TYPE_CFG_WR && Register == FACTORY_REG_MAC_UPPER) {
-         Upper = Value;
-         bHaveUpper = true;
-      }
-      else if(Type == FACTORY_TYPE_CFG_WR && Register == FACTORY_REG_MAC_LOWER) {
-         Lower = Value;
-         bHaveLower = true;
+      switch(Register) {
+         case FACTORY_REG_BRD_ID:
+            pInfo->BoardId = Value;
+            pInfo->bHaveBoardId = true;
+            break;
+
+         case FACTORY_REG_CHIP_ID:
+            pInfo->ChipId = Value;
+            pInfo->bHaveChipId = true;
+            break;
+
+         case FACTORY_REG_MAC_UPPER:
+            Upper = Value;
+            bHaveUpper = true;
+            break;
+
+         case FACTORY_REG_MAC_LOWER:
+            Lower = Value;
+            bHaveLower = true;
+            break;
+
+         default:
+            if(Register >= FACTORY_REG_SN_FIRST && Register <= FACTORY_REG_SN_LAST) {
+            // Undo the byte swap: the record's last byte is the first character
+               pSn = (uint8_t *) &pInfo->Sn[(Register - FACTORY_REG_SN_FIRST) * 4];
+               pSn[0] = p[7];
+               pSn[1] = p[6];
+               pSn[2] = p[5];
+               pSn[3] = p[4];
+               SnRegs |= 1 << (Register - FACTORY_REG_SN_FIRST);
+            }
+            break;
       }
    }
+   pInfo->bHaveSn = SnRegs == 0xf;
 
-   if(!bHaveUpper || !bHaveLower || Upper > 0xffff) {
-      return false;
-   }
-
-   Mac[0] = (uint8_t) (Upper >> 8);
-   Mac[1] = (uint8_t) Upper;
-   Mac[2] = (uint8_t) (Lower >> 24);
-   Mac[3] = (uint8_t) (Lower >> 16);
-   Mac[4] = (uint8_t) (Lower >> 8);
-   Mac[5] = (uint8_t) Lower;
-
-// Reject multicast and all zero addresses
-   if((Mac[0] & 1) || (Mac[0] | Mac[1] | Mac[2] | Mac[3] | Mac[4] | Mac[5]) == 0) {
-      return false;
+   if(bHaveUpper && bHaveLower && Upper <= 0xffff) {
+      Mac[0] = (uint8_t) (Upper >> 8);
+      Mac[1] = (uint8_t) Upper;
+      Mac[2] = (uint8_t) (Lower >> 24);
+      Mac[3] = (uint8_t) (Lower >> 16);
+      Mac[4] = (uint8_t) (Lower >> 8);
+      Mac[5] = (uint8_t) Lower;
+      pInfo->bHaveMac = IsValidMac(Mac);
    }
 
    return true;
 }
 
-// Replace the default MAC address in gOurMac with the one programmed into
-// flash at the factory, if there is one.
-void GetFactoryMac()
+// Use the MAC address from the pano_ldr data block (TAG_MAC), if it has a
+// valid one. Returns false if it doesn't, leaving gOurMac unchanged.
+static bool UseLdrMac(void)
+{
+   uint8_t *Mac = gLdrMac;
+
+   if(!gbHaveLdrMac || !IsValidMac(Mac)) {
+      return false;
+   }
+   memcpy(gOurMac,Mac,ETH_HWADDR_LEN);
+   ALOG("pano_ldr MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
+        Mac[0],Mac[1],Mac[2],Mac[3],Mac[4],Mac[5]);
+   return true;
+}
+
+// Read the board information programmed into flash at the factory.
+// Set gOurMac from the first of these that has a valid MAC address:
+//   1. the factory data block
+//   2. TAG_MAC in the pano_ldr data block (ParseDataBlock() must run first)
+//   3. the compiled-in default (MAC_ADR)
+// If bLdrBlockEmpty is true, the pano_ldr data block has no entries yet:
+// copy the board ID, chip ID, serial number and MAC address into it.
+void GetFactoryInfo(bool bLdrBlockEmpty)
 {
 // The G2 rev B (16 MB flash) keeps it at 0x8c0000. The wiki gives both
 // 0x6b0000 and 0x6c0000 for the G2 rev C (8 MB flash), so try both.
    static const uint32_t RevBAdr[] = {0x8c0000};
    static const uint32_t RevCAdr[] = {0x6b0000,0x6c0000};
-   const FlashInfo_t *pInfo = spi_get_flashinfo();
+   const FlashInfo_t *pFlash = spi_get_flashinfo();
    const uint32_t *pAdr;
    int Count;
-   uint8_t Mac[ETH_HWADDR_LEN];
+   FactoryInfo_t Info;
+   uint8_t *Mac = Info.Mac;
+   bool bFound = false;
    int i;
 
-   if(pInfo->FlashSize == 16 * 1024 * 1024) {
+   if(pFlash->FlashSize == 16 * 1024 * 1024) {
       pAdr = RevBAdr;
       Count = sizeof(RevBAdr) / sizeof(RevBAdr[0]);
    }
@@ -1558,14 +1658,48 @@ void GetFactoryMac()
    }
 
    for(i = 0; i < Count; i++) {
-      if(ReadFactoryMac(pAdr[i],Mac)) {
-         memcpy(gOurMac,Mac,ETH_HWADDR_LEN);
-         ALOG("factory MAC %02x:%02x:%02x:%02x:%02x:%02x @ 0x%lx\n",
-              Mac[0],Mac[1],Mac[2],Mac[3],Mac[4],Mac[5],pAdr[i]);
-         return;
+      if(ReadFactoryInfo(pAdr[i],&Info)) {
+         bFound = true;
+         break;
       }
    }
-   ALOG("no factory MAC found, using default\n");
+
+   if(bFound && Info.bHaveMac) {
+      memcpy(gOurMac,Mac,ETH_HWADDR_LEN);
+      ALOG("factory MAC %02x:%02x:%02x:%02x:%02x:%02x @ 0x%lx\n",
+           Mac[0],Mac[1],Mac[2],Mac[3],Mac[4],Mac[5],Info.Adr);
+   }
+   else {
+      if(bFound) {
+         ALOG("no factory MAC @ 0x%lx\n",Info.Adr);
+      }
+      else {
+         ALOG("no factory data block found\n");
+      }
+      if(!UseLdrMac()) {
+         ALOG("using default MAC\n");
+      }
+   }
+
+   if(!bFound) {
+      return;
+   }
+
+   if(bLdrBlockEmpty) {
+      ALOG("data block empty, copying factory info\n");
+      if(Info.bHaveBoardId) {
+         AddBoardInfo(TAG_BOARD_ID,sizeof(Info.BoardId),&Info.BoardId);
+      }
+      if(Info.bHaveChipId) {
+         AddBoardInfo(TAG_CHIP_ID,sizeof(Info.ChipId),&Info.ChipId);
+      }
+      if(Info.bHaveSn) {
+         AddBoardInfo(TAG_SN,sizeof(Info.Sn),Info.Sn);
+      }
+      if(Info.bHaveMac) {
+         AddBoardInfo(TAG_MAC,sizeof(Info.Mac),Info.Mac);
+      }
+   }
 }
 
 void AddBoardInfo(Tag_t Tag,size_t Len,void *TagData)
