@@ -8,6 +8,7 @@ Usage:
     python3 s6_multiboot_dump.py -v design.bit       # full packet-by-packet dump
     python3 s6_multiboot_dump.py *.bit *.bin         # several files, each labelled
     python3 s6_multiboot_dump.py flash_image.bin --all-syncs
+    python3 s6_multiboot_dump.py --crc-only *.bit   # check the CRCs only
     python3 s6_multiboot_dump.py --selftest
 
 Stdlib only, Python 3.6+.
@@ -29,6 +30,13 @@ Spartan-6 specifics (differ from Virtex/7-series):
   * Type 2 header: [15:13]=010, [12:11]=opcode, [10:5]=register, [4:0]=0,
     followed by a 32-bit word count (two 16-bit words). Used for FDRI.
   * IDCODE, CRC, EXP_SIGN, RDBK_SIGN and FAR_MAJ/FAR_MIN are written as 2 words.
+  * BitGen follows each Type 2 FDRI write with 2 auto-CRC words, no header.
+  * The CRC is 22 bits and steps once per register write word (not in UG380;
+    matches every check in ISE 14.7 images for the XC6SLX150 and XC6SLX100):
+        crc = ((crc << 1) & 0x3FFFFF) ^ (0x9081 if bit 21 was set else 0)
+        crc ^= (register << 16) | word
+    RCRC resets it to 0. CRC register writes and NOPs are not included.
+    Every auto-CRC and CRC register write is checked against it.
 """
 
 import argparse
@@ -296,7 +304,6 @@ DECODERS = {
     "GENERAL5": lambda w: ["user data=0x%04X" % w[0]],
     "HC_OPT_REG": dec_hc_opt, "PWRDN_REG": dec_pwrdn, "CCLK_FREQ": dec_cclk,
     "SEU_OPT": dec_seu, "FAR_MAJ": dec_far, "IDCODE": dec_idcode,
-    "CRC": lambda w: dec_32(w, "CRC") + ["(not verified by this tool)"],
     "EXP_SIGN": lambda w: dec_32(w, "expected signature"),
     "RDBK_SIGN": lambda w: dec_32(w, "readback signature"),
     "FLR": dec_flr, "PU_GWE": lambda w: dec_pu(w, "PU_GWE"),
@@ -342,11 +349,45 @@ def find_sync(data, start=0):
 # --------------------------------------------------------------------------
 # Packet stream decoder
 # --------------------------------------------------------------------------
+CRC_MASK, CRC_POLY = 0x3FFFFF, 0x9081
+
+
+def crc_step(crc, reg, word):
+    """Add one 16-bit word written to register reg to the 22-bit CRC."""
+    crc = ((crc << 1) & CRC_MASK) ^ (CRC_POLY if crc >> 21 else 0)
+    return crc ^ (reg << 16) ^ word
+
+
 class Summary:
     def __init__(self):
         self.vals = {}
         self.cmds = []
         self.fdri_words = 0
+        self.fdri_packets = 0
+        self.checks = []        # (offset, value in the stream, computed value)
+        self.truncated = False  # the file ends inside a packet
+
+    def cmd_list(self):
+        """Commands in order of first use, with a count if used more than once."""
+        counts = {}
+        for c in self.cmds:
+            name = c.split(" ")[0]
+            counts[name] = counts.get(name, 0) + 1
+        return ", ".join(n if k == 1 else "%s x%d" % (n, k)
+                         for n, k in counts.items()) or "none"
+
+    def crc_line(self):
+        if not self.checks:
+            return None
+        bad = [c for c in self.checks if c[1] != c[2]]
+        line = "CRC checks: %d, " % len(self.checks)
+        if not bad:
+            return line + "all match"
+        line += "%d MISMATCH (first at 0x%X: 0x%06X, computed 0x%06X)" % (
+            len(bad), bad[0][0], bad[0][1], bad[0][2])
+        if self.vals.get("COR1", 0) & 0x0010:
+            line += "; ignored, COR1.CRC_BYPASS is set"
+        return line
 
     def report(self, out, verbose=True):
         v = self.vals
@@ -366,7 +407,9 @@ class Summary:
                 return "not set"
             out("  MultiBoot image address: " + plain("GENERAL1", "GENERAL2"))
             out("  Golden image address:    " + plain("GENERAL3", "GENERAL4"))
-            out("  Commands issued: " + (", ".join(c.split(" ")[0] for c in self.cmds) or "none"))
+            out("  Commands issued: " + self.cmd_list())
+            if self.crc_line():
+                out("  " + self.crc_line())
             return
         out("  MultiBoot image address (GENERAL1/2): " + addr("GENERAL1", "GENERAL2"))
         out("  Golden image address    (GENERAL3/4): " + addr("GENERAL3", "GENERAL4"))
@@ -380,18 +423,28 @@ class Summary:
             out("  RESET_ON_ERR: %s" % ("on" if v["COR2"] & 0x8000 else "off"))
         if "IDCODE" in v:
             out("  " + dec_idcode([v["IDCODE"] >> 16, v["IDCODE"] & 0xFFFF])[0])
-        out("  Commands issued: " + (", ".join(c.split(" ")[0] for c in self.cmds) or "none"))
+        out("  Commands issued: " + self.cmd_list())
         if any(c.startswith("IPROG") for c in self.cmds):
             out("  -> This stream issues IPROG: it is a MultiBoot header that reboots"
                 " the FPGA from the MultiBoot address above.")
         if self.fdri_words:
-            out("  Frame data (FDRI): %d words (%d bytes)" % (self.fdri_words, self.fdri_words * 2))
+            out("  Frame data (FDRI): %d words (%d bytes) in %d packets"
+                % (self.fdri_words, self.fdri_words * 2, self.fdri_packets))
+        if self.crc_line():
+            out("  " + self.crc_line())
 
 
 def decode_stream(data, pos, out, summary, show_data=False):
     """Decode 16-bit packets starting right after a sync word at data[pos].
     Returns the byte offset where decoding stopped."""
     nop_run = 0
+    crc = 0
+
+    def check_crc(off, w0, w1, label):
+        stored = ((w0 << 16) | w1) & CRC_MASK
+        summary.checks.append((off, stored, crc))
+        out("            %s 0x%06X: %s" % (label, stored, "OK" if stored == crc else
+                                           "MISMATCH, computed 0x%06X" % crc))
 
     def flush_nops():
         nonlocal nop_run
@@ -418,18 +471,33 @@ def decode_stream(data, pos, out, summary, show_data=False):
         if ptype == 2:
             if pos + 4 > n:
                 out("0x%08X  %04X  truncated Type 2 header" % (off, h))
+                summary.truncated = True
                 return pos
             hi, lo = struct.unpack(">HH", data[pos:pos + 4])
             pos += 4
             count = (hi << 16) | lo
             out("0x%08X  %04X  Type2 %s %s, %d words (%d bytes) [data skipped]"
                 % (off, h, OPCODES[op], rname, count, count * 2))
+            if op == 2:
+                end = min(pos + count * 2, n)
+                for (w,) in struct.iter_unpack(">H", data[pos:end - (end - pos) % 2]):
+                    crc = crc_step(crc, reg, w)
             if rname == "FDRI" and op == 2:
                 summary.fdri_words += count
+                summary.fdri_packets += 1
             pos += count * 2
             if pos > n:
                 out("            WARNING: Type 2 payload runs past end of file")
+                summary.truncated = True
                 return n
+            if rname == "FDRI" and op == 2:
+                if pos + 4 > n:
+                    out("            WARNING: file ends before the auto-CRC")
+                    summary.truncated = True
+                    return n
+                w0, w1 = struct.unpack(">HH", data[pos:pos + 4])
+                check_crc(pos, w0, w1, "auto-CRC")
+                pos += 4
             continue
 
         if h == 0xFFFF:
@@ -446,13 +514,25 @@ def decode_stream(data, pos, out, summary, show_data=False):
                 break
             payload.append(struct.unpack(">H", data[pos:pos + 2])[0])
             pos += 2
+        truncated_t1 = len(payload) < wc
+        if truncated_t1:
+            summary.truncated = True
 
         words = " ".join("%04X" % x for x in payload)
         out("0x%08X  %04X  Type1 %-5s %-10s wc=%d  %s"
             % (off, h, OPCODES[op], rname, wc, words if (len(payload) <= 4 or show_data) else
                words[:24] + " ..."))
+        if truncated_t1:
+            out("            WARNING: packet runs past end of file (%d of %d words)"
+                % (len(payload), wc))
 
         if op == 2 and payload:
+            if rname == "CRC":
+                if len(payload) == 2:
+                    check_crc(off + 2, payload[0], payload[1], "CRC")
+            else:
+                for w in payload:
+                    crc = crc_step(crc, reg, w)
             dec = DECODERS.get(rname)
             if dec and rname not in ("FDRI",):
                 for line in dec(payload):
@@ -466,6 +546,8 @@ def decode_stream(data, pos, out, summary, show_data=False):
             if rname == "CMD":
                 c = CMDS.get(payload[0] & 0x1F, "0x%X" % payload[0])
                 summary.cmds.append(c)
+                if payload[0] & 0x1F == 0x7:
+                    crc = 0
                 if payload[0] & 0x1F == 0xD:
                     out("            -- DESYNC: end of this configuration stream --")
                     return pos
@@ -576,12 +658,19 @@ def sample_full_image():
     s += t1w("CMD", 0x0001)
     frames = b"\x12\x34" * 64
     s += struct.pack(">H", (2 << 13) | (2 << 11) | (REG["FDRI"] << 5))
-    s += struct.pack(">I", len(frames) // 2) + frames
-    s += t1w("CRC", 0x00AB, 0xCDEF) + t1w("CMD", 0x0003) + NOP * 4
+    s += struct.pack(">I", len(frames) // 2) + frames + b"\0" * 4   # auto-CRC
+    s += t1w("CMD", 0x000A) + t1w("CMD", 0x0003) + NOP * 4
     s += t1w("CMD", 0x0005) + NOP + t1w("FAR_MAJ", 0xFFFF, 0xFFFF)
-    s += t1w("MASK", 0x00CF) + t1w("CTL", 0x0081) + t1w("CRC", 0x0012, 0x3456)
+    s += t1w("MASK", 0x00CF) + t1w("CTL", 0x0081) + t1w("CRC", 0, 0)
     s += NOP + t1w("CMD", 0x000D) + NOP * 16
-    return s
+    # Fill in the CRC values: a check doesn't change the running CRC, so the
+    # values computed in one pass are the right ones
+    summ = Summary()
+    decode_stream(s, s.find(SYNC) + 4, lambda *_: None, summ)
+    s = bytearray(s)
+    for off, _, crc in summ.checks:
+        struct.pack_into(">HH", s, off, crc >> 16, crc & 0xFFFF)
+    return bytes(s)
 
 
 def make_bit(payload, design="sample.ncd;UserID=0xFFFFFFFF", part="6slx9tqg144",
@@ -594,6 +683,32 @@ def make_bit(payload, design="sample.ncd;UserID=0xFFFFFFFF", part="6slx9tqg144",
     h += b"e" + struct.pack(">I", len(payload))
     return h + payload
 
+
+
+HEADER_ONLY = "header-only"
+TRUNCATED = "truncated"
+
+
+def crc_passes(data):
+    """Check the CRCs of every configuration stream in the file (a flash image
+    can hold a MultiBoot header, a golden and a MultiBoot bitstream).
+    True if at least one stream has CRC checks and every check matches; a
+    MultiBoot header has none, so it neither passes nor fails a file.
+    False if any check doesn't match, even in a truncated file.
+    TRUNCATED if the file ends inside a packet (a cut-off bitstream).
+    HEADER_ONLY if no stream has CRC checks and one issues IPROG (the file
+    holds only a MultiBoot header). None if there is no sync word."""
+    summaries = dump(data, lambda *_: None, all_syncs=True, verbose=False)
+    if not summaries:
+        return None
+    checks = [c for sm in summaries for c in sm.checks]
+    if any(c[1] != c[2] for c in checks):
+        return False
+    if any(sm.truncated for sm in summaries):
+        return TRUNCATED
+    if not checks and any(c.startswith("IPROG") for sm in summaries for c in sm.cmds):
+        return HEADER_ONLY
+    return bool(checks) and all(c[1] == c[2] for c in checks)
 
 
 def selftest(write_dir=None):
@@ -611,6 +726,15 @@ def selftest(write_dir=None):
     v = sm[0].vals
     ok &= v.get("IDCODE") == 0x04001093 and v.get("COR2") == 0x89EE
     ok &= sm[0].fdri_words == 64 and sm[0].cmds[-1].startswith("DESYNC")
+    ok &= len(sm[0].checks) == 2 and all(c[1] == c[2] for c in sm[0].checks)
+    ok &= sm[0].crc_line() == "CRC checks: 2, all match"
+
+    # 1b. a corrupted CRC is reported
+    bad = bytearray(full)
+    bad[bad.rfind(t1w("CRC", 0, 0)[:2]) + 5] ^= 1
+    sm = dump(bytes(bad), out, verbose=True)
+    ok &= "MISMATCH" in sm[0].crc_line()
+    ok &= any("CRC 0x" in l and "MISMATCH, computed" in l for l in lines)
     ok &= any("part  : 6slx9tqg144" in l for l in lines)
 
     # 2. .bin flash image: MultiBoot header followed by golden image
@@ -631,6 +755,22 @@ def selftest(write_dir=None):
     ok &= brief[0].strip() == "MultiBoot image address: 0x050000"
     ok &= brief[1].strip() == "Golden image address:    0x000000"
     ok &= brief[2].strip() == "Commands issued: NULL, IPROG"
+
+    # 5. --crc-only: good image passes; corrupt image fails; a MultiBoot
+    #    header alone has no CRC to check
+    ok &= crc_passes(bit) is True and crc_passes(bytes(bad)) is False
+    ok &= crc_passes(hdr) == HEADER_ONLY and crc_passes(flash) is True
+    ok &= crc_passes(hdr + b"\xFF" * 64 + bytes(bad)) is False
+    ok &= crc_passes(b"\x00" * 64) is None
+    #    cut off before the first auto-CRC, and inside the FDRI data
+    i = full.find(struct.pack(">H", (2 << 13) | (2 << 11) | (REG["FDRI"] << 5)))
+    ok &= crc_passes(full[:i + 20]) == TRUNCATED
+    ok &= crc_passes(full[:i + 6 + 128 + 2]) == TRUNCATED
+    #    a bad auto-CRC before the cut still fails
+    cut = bytearray(full)
+    cut[i + 6 + 128 + 3] ^= 1                         # first auto-CRC
+    cut = bytes(cut[:cut.rfind(t1w("CRC", 0, 0)[:2]) + 4])   # cut in the CRC write
+    ok &= crc_passes(cut) is False
 
     if write_dir:
         os.makedirs(write_dir, exist_ok=True)
@@ -655,6 +795,15 @@ def main():
                          " images in one flash dump)")
     ap.add_argument("--show-data", action="store_true",
                     help="print all words of long Type 1 packets")
+    ap.add_argument("--crc-only", action="store_true",
+                    help="only check the CRCs; for each file print '<file>: Multiboot CRC"
+                         " header check passed.' or '... failed.', or '<file>: No multiboot"
+                         " header found.' if it has no sync word. Every configuration"
+                         " stream in the file is checked (no need for --all-syncs). A file"
+                         " holding only a MultiBoot header prints '<file>: Only multiboot"
+                         " header present, no CRC to check.'; a cut-off bitstream prints"
+                         " '<file>: File truncated, CRC not checked.' Exits 1 unless every"
+                         " file passes or holds only a MultiBoot header")
     ap.add_argument("--selftest", action="store_true",
                     help="decode built-in synthetic samples and check the results")
     ap.add_argument("--write-samples", metavar="DIR",
@@ -680,6 +829,27 @@ def main():
             files.append(name)
 
     status = 0
+    if a.crc_only:
+        for name in files:
+            try:
+                with open(name, "rb") as f:
+                    good = crc_passes(f.read())
+            except OSError as e:
+                print("%s: ERROR: cannot read file: %s." % (name, e.strerror))
+                status = 1
+                continue
+            if good is None:
+                print("%s: No multiboot header found." % name)
+            elif good == HEADER_ONLY:
+                print("%s: Only multiboot header present, no CRC to check." % name)
+            elif good == TRUNCATED:
+                print("%s: File truncated, CRC not checked." % name)
+            else:
+                print("%s: Multiboot CRC header check %s."
+                      % (name, "passed" if good else "failed"))
+            status |= good is not True and good != HEADER_ONLY
+        sys.exit(status)
+
     for i, name in enumerate(files):
         if i:
             print()
