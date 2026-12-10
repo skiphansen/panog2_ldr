@@ -138,6 +138,14 @@ uint8_t gOurMac[] = {MAC_ADR};
 // MAC address from TAG_MAC in the pano_ldr data block, if bHaveLdrMac
 uint8_t gLdrMac[ETH_HWADDR_LEN];
 bool gbHaveLdrMac;
+// Board info from the pano_ldr data block, valid if the matching bHave flag is set
+#define LDR_SN_LEN   16
+uint32_t gLdrBoardId;
+uint32_t gLdrChipId;
+char gLdrSn[LDR_SN_LEN + 1];
+bool gbHaveLdrBoardId;
+bool gbHaveLdrChipId;
+bool gbHaveLdrSn;
 struct netif gNetif;
 struct tcp_pcb *gTCP_pcb;
 bool gSendWelcome;
@@ -178,12 +186,13 @@ void AddBoardInfo(Tag_t Tag,size_t Len,void *TagData);
 int ButtonPressed(void);
 void ReBoot(uint32_t SpiAdr);
 
-const char gVerStr[] = "Pano LDR v0.03 compiled " __DATE__ " " __TIME__ "\r\n";
+const char gVerStr[] = "Pano LDR v0.04 compiled " __DATE__ " " __TIME__ "\r\n";
 
 int AutoBootCmd(char *CmdLine);
 int AutoEraseCmd(char *CmdLine);
 int BootAdrCmd(char *CmdLine);
 int FlashCmd(char *CmdLine);
+int InfoCmd(char *CmdLine);
 int ExitCmd(char *CmdLine);
 int RebootCmd(char *CmdLine);
 int DumpCmd(char *CmdLine);
@@ -200,6 +209,7 @@ const CommandTable_t gCmdTable[] = {
    { "dump     ",  "<flash adr> <length>",NULL,DumpCmd},
    { "erase    ",  "<start adr> <end adr>",NULL,EraseCmd},
    { "flash    ",  "<filename> <flash adr>",NULL,FlashCmd},
+   { "info     ",  "Display board info",NULL,InfoCmd},
    { "map      ",  "Display blank regions in flash",NULL,MapCmd},
    { "exit     ",  "Close connection",NULL,ExitCmd},
    { "reboot   ",  "<flash adr>",NULL,RebootCmd},
@@ -1234,6 +1244,47 @@ int BootAdrCmd(char *CmdLine)
    return Ret;
 }
 
+// Display the board ID, chip ID and serial number from the pano_ldr data
+// block and the MAC address the Ethernet MAC is programmed with
+int InfoCmd(char *CmdLine)
+{
+   const char *Board;
+   uint32_t Mac0 = ETH_MAC0;
+   uint32_t Mac1 = ETH_MAC1;
+
+   ParseDataBlock();
+
+   if(gbHaveLdrBoardId) {
+      switch(gLdrBoardId) {
+         case BOARD_ID_G1:       Board = "G1"; break;
+         case BOARD_ID_G1_PLUS:  Board = "G1+"; break;
+         case BOARD_ID_G2_B:     Board = "G2 Rev B"; break;
+         case BOARD_ID_G2_C:     Board = "G2 Rev C"; break;
+         case BOARD_ID_DZ22_2:   Board = "DZ22-2"; break;
+         default:                Board = "unknown"; break;
+      }
+      NetPrintf("Board ID: 0x%08x (%s)\n",gLdrBoardId,Board);
+   }
+   else {
+      NetPrintf("Board ID: not set\n");
+   }
+
+   if(gbHaveLdrChipId) {
+      NetPrintf("Chip ID:  0x%08x\n",gLdrChipId);
+   }
+   else {
+      NetPrintf("Chip ID:  not set\n");
+   }
+
+   NetPrintf("Serial:   %s\n",gbHaveLdrSn ? gLdrSn : "not set");
+
+   NetPrintf("MAC:      %02x:%02x:%02x:%02x:%02x:%02x\n",
+             (Mac1 >> 8) & 0xff,Mac1 & 0xff,
+             Mac0 >> 24,(Mac0 >> 16) & 0xff,(Mac0 >> 8) & 0xff,Mac0 & 0xff);
+
+   return RESULT_OK;
+}
+
 int ExitCmd(char *CmdLine)
 {
    NetWaitBufEmpty();
@@ -1418,6 +1469,9 @@ uint32_t ParseDataBlock()
    uint32_t Ret = 0;
 
    gbHaveLdrMac = false;
+   gbHaveLdrBoardId = false;
+   gbHaveLdrChipId = false;
+   gbHaveLdrSn = false;
 
    do {
       DataPageOffset = p->FlashSize - p->EraseSize;
@@ -1454,6 +1508,29 @@ uint32_t ParseDataBlock()
 
             case TAG_TFTP_SRV:
                gTftp.ServerIP.addr = *((uint32_t *) pValue);
+               break;
+
+            case TAG_BOARD_ID:
+               if(TagLen == sizeof(uint32_t)) {
+                  gLdrBoardId = *((uint32_t *) pValue);
+                  gbHaveLdrBoardId = true;
+               }
+               break;
+
+            case TAG_CHIP_ID:
+               if(TagLen == sizeof(uint32_t)) {
+                  gLdrChipId = *((uint32_t *) pValue);
+                  gbHaveLdrChipId = true;
+               }
+               break;
+
+            case TAG_SN:
+               if(TagLen > LDR_SN_LEN) {
+                  TagLen = LDR_SN_LEN;
+               }
+               memcpy(gLdrSn,pValue,TagLen);
+               gLdrSn[TagLen] = 0;
+               gbHaveLdrSn = true;
                break;
 
             case TAG_MAC:
