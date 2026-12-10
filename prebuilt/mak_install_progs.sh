@@ -1,7 +1,11 @@
-#set -x
+set -x
 
-PROG_FPGA_DIR=../../pano_progfpga
+# Run from prebuilt/; pano_progfpga is a submodule at the top of this repo
 PREBUILT_DIR=`pwd`
+PROG_FPGA_DIR=${PREBUILT_DIR}/../pano_progfpga
+
+# Build patch_progfpga and make the patched/ copies of the stock installers
+make -C ${PROG_FPGA_DIR} || exit 1
 
 make_install() {
     if [ ${1} == "c" ];then

@@ -13,3 +13,6 @@
 [submodule "cores/cpu/riscv"]
 	path = cores/cpu/riscv
 	url = https://github.com/ultraembedded/riscv
+[submodule "pano_progfpga"]
+	path = pano_progfpga
+	url = https://github.com/skiphansen/pano_progfpga.git
