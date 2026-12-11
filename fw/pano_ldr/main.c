@@ -107,6 +107,9 @@ typedef struct {
 #define BOARD_ID_G2_C      0x08010002
 #define BOARD_ID_DZ22_2    0x08011000
 
+#define REV_B_FLASH_SIZE   0x1000000
+#define REV_B_PANO_DATA    0x8c0000
+#define REV_C_PANO_DATA    0x6c0000
 #define GOLDEN_IMAGE_ADR   0x40000
 
 #define AUTOBOOT_OFF       0
@@ -135,9 +138,6 @@ int gRxCount;
 uint8_t gRxBuf[RX_BUF_LEN];
 
 uint8_t gOurMac[] = {MAC_ADR};
-// MAC address from TAG_MAC in the pano_ldr data block, if bHaveLdrMac
-uint8_t gLdrMac[ETH_HWADDR_LEN];
-bool gbHaveLdrMac;
 // Board info from the pano_ldr data block, valid if the matching bHave flag is set
 #define LDR_SN_LEN   16
 uint32_t gLdrBoardId;
@@ -159,6 +159,13 @@ uint32_t sys_now(void);
 uint32_t gAutoBootAdr = GOLDEN_IMAGE_ADR;
 uint32_t gBoardID;
 const char DelayedStr[] = "delayed";
+const char *Mode[] = { "off","on",DelayedStr};
+const FlashInfo_t *gFlashInfo;
+uint32_t gEraseSize;
+uint32_t gFlashSize;
+uint32_t gPageSize;
+uint32_t gDataPageAdr;
+uint8_t gSN[17];
 
 void ClearRxFifo(void);
 err_t pano_netif_init(struct netif *netif);
@@ -177,11 +184,11 @@ void SendPrompt(void);
 void UpdateLEDs(void);
 int GetAdrAndLen(char **pCmdline,uint32_t *pAdr,uint32_t *pLen);
 int GetTftpTransferVals(char **pCmdline,TransferType_t Type);
-bool CheckEmpty(uint32_t Adr,uint32_t PageSize,uint32_t EraseSize);
+bool CheckEmpty(uint32_t Adr);
 int TftpTranserWait(tftp_ldr_internal *p);
 int FlashInternal(char *CmdLine,bool bAutoErase);
 uint32_t ParseDataBlock(void);
-void GetFactoryInfo(bool bLdrBlockEmpty);
+void GetFactoryInfo(void);
 void AddBoardInfo(Tag_t Tag,size_t Len,void *TagData);
 int ButtonPressed(void);
 void ReBoot(uint32_t SpiAdr);
@@ -252,12 +259,17 @@ int main(int argc, char *argv[])
    spi_init(CONFIG_SPILITE_BASE);
    spi_chip_init();
 
-   {
-      const FlashInfo_t *pFlash = spi_get_flashinfo();
-   // ParseDataBlock() returns the start of the block when it has no entries
-      bool bLdrBlockEmpty =
-         ParseDataBlock() == pFlash->FlashSize - pFlash->EraseSize;
-      GetFactoryInfo(bLdrBlockEmpty);
+// Saving the following in globals (yuck) reduces code size a bit
+   gFlashInfo = spi_get_flashinfo();
+   gFlashSize = gFlashInfo->FlashSize;
+   gEraseSize = gFlashInfo->EraseSize;
+   gPageSize = gFlashInfo->PageSize;
+   gDataPageAdr = gFlashSize - gEraseSize;
+
+   LOG("Is 0x%x empty ?\n",gDataPageAdr);
+   if(CheckEmpty(gDataPageAdr)) {
+      LOG("Pano_ldr data page is empty\n");
+      GetFactoryInfo();
    }
    if(gAutoBoot == AUTOBOOT_ON && !ButtonPressed()) {
    // auto boot now
@@ -759,8 +771,8 @@ int NetPrintf(const char *Format, ...)
    va_start(Args,Format);
 
    p->Len = vsnprintf(p->PrintBuf,sizeof(p->PrintBuf),Format,Args);
-   LOG("Sending:\n---\n%s\n",p->PrintBuf);
-   LOG_R("\n---\n");
+   VLOG("Sending:\n---\n%s\n",p->PrintBuf);
+   VLOG_R("\n---\n");
    NetPrintFillPcb(gTcpCon);
 }
 
@@ -948,8 +960,6 @@ int EraseCmd(char *CmdLine)
    uint32_t EndAdr;
    uint32_t Len;
    uint32_t BytesErased;
-   const FlashInfo_t *pInfo = spi_get_flashinfo();
-   uint32_t EraseSize = pInfo->EraseSize;
    char *cp = CmdLine;
    
    do {
@@ -961,21 +971,21 @@ int EraseCmd(char *CmdLine)
       }
 
       Len = EndAdr - Adr + 1;
-      if((Adr % EraseSize) != 0) {
+      if((Adr % gEraseSize) != 0) {
          Ret = RESULT_ERR;
          NetPrintf("Error - address not at erase boundary\n");
          break;
       }
-      if((Len % EraseSize) != 0) {
+      if((Len % gEraseSize) != 0) {
          Ret = RESULT_ERR;
          NetPrintf("Error - length not a multiple of the erase size\n");
          break;
       }
       LOG("Calling spi_erase Adr 0x%x Len 0x%x\n",Adr,Len);
       while(Adr < EndAdr) {
-         spi_erase(Adr,EraseSize);
+         spi_erase(Adr,gEraseSize);
          NetPrintf(".");
-         Adr += EraseSize;
+         Adr += gEraseSize;
       }
       NetPrintf("\nErased %dK\n",Len / 1024);
    } while(false);
@@ -1089,10 +1099,6 @@ int MapCmd(char *CmdLine)
 {
    uint32_t Adr = 0;
    uint32_t LastAdr = 0;
-   uint32_t FlashSize;
-   uint32_t PageSize;
-   uint32_t EraseSize;
-   const FlashInfo_t *pFlashInfo = spi_get_flashinfo();
    int Ret = RESULT_OK;
    char *pEmpty;
    bool bWasEmpty;
@@ -1100,34 +1106,29 @@ int MapCmd(char *CmdLine)
    bool bPrintStart = true;
    
    do {
-      if(pFlashInfo == NULL) {
+      if(gFlashInfo == NULL) {
          Ret = RESULT_INTERNAL_ERR;
          break;
       }
-      FlashSize = pFlashInfo->FlashSize;
-      PageSize = pFlashInfo->PageSize;
-      EraseSize = pFlashInfo->EraseSize;
-      pEmpty = &gTemp[PageSize];
-      memset(pEmpty,0xff,PageSize);
 
-      spi_read(Adr,gTemp,PageSize);
-      bEmpty = CheckEmpty(Adr,PageSize,EraseSize);
+      spi_read(Adr,gTemp,gPageSize);
+      bEmpty = CheckEmpty(Adr);
       bWasEmpty = bEmpty;
 
       NetPrintf("%s: %d MB, %d KB sectors\n",
-                pFlashInfo->Desc,
-                pFlashInfo->FlashSize /(1024 * 1024),
-                pFlashInfo->EraseSize / 1024);
+                gFlashInfo->Desc,
+                gFlashSize /(1024 * 1024),
+                gEraseSize / 1024);
 
-      while(Adr < FlashSize) {
+      while(Adr < gFlashSize) {
          if(bPrintStart) {
             bPrintStart = false;
             NetPrintf("0x%06x -> ",Adr);
             NetWaitBufEmpty();
          }
-         Adr += EraseSize;
-         bEmpty = CheckEmpty(Adr,PageSize,EraseSize);
-         if(bWasEmpty == bEmpty && Adr == FlashSize) {
+         Adr += gEraseSize;
+         bEmpty = CheckEmpty(Adr);
+         if(bWasEmpty == bEmpty && Adr == gFlashSize) {
          // force display if entire flash is erased or in use
             bEmpty = !bEmpty;
          }
@@ -1174,7 +1175,6 @@ int AutoBootCmd(char *CmdLine)
    int AutoBoot = 0;
    bool On;
    char *cp;
-   const char *Mode[] = { "off","on",DelayedStr};
 
    do {
       if(!*CmdLine) {
@@ -1254,33 +1254,44 @@ int InfoCmd(char *CmdLine)
 
    ParseDataBlock();
 
+   NetPrintf(" Autoboot: %s\n",Mode[gAutoBoot]);
+   NetPrintf("AutoErase: o%s\n",gTftp.bAutoErase ? "n":"ff");
+   NetPrintf("  Bootadr: 0x%x\n",gAutoBootAdr);
    if(gbHaveLdrBoardId) {
       switch(gLdrBoardId) {
-         case BOARD_ID_G1:       Board = "G1"; break;
-         case BOARD_ID_G1_PLUS:  Board = "G1+"; break;
-         case BOARD_ID_G2_B:     Board = "G2 Rev B"; break;
-         case BOARD_ID_G2_C:     Board = "G2 Rev C"; break;
-         case BOARD_ID_DZ22_2:   Board = "DZ22-2"; break;
-         default:                Board = "unknown"; break;
+         case BOARD_ID_G1:
+            Board = "G1"; 
+            break;
+         case BOARD_ID_G1_PLUS:
+            Board = "G1+";
+            break;
+         case BOARD_ID_G2_B:
+            Board = "G2 Rev B";
+            break;
+         case BOARD_ID_G2_C:
+            Board = "G2 Rev C";
+            break;
+         case BOARD_ID_DZ22_2:
+            Board = "DZ22-2";
+            break;
+         default:
+            Board = "unknown";
+            break;
       }
-      NetPrintf("Board ID: 0x%08x (%s)\n",gLdrBoardId,Board);
-   }
-   else {
-      NetPrintf("Board ID: not set\n");
+      NetPrintf("  BoardID: 0x%08x (%s)\n",gLdrBoardId,Board);
    }
 
    if(gbHaveLdrChipId) {
-      NetPrintf("Chip ID:  0x%08x\n",gLdrChipId);
-   }
-   else {
-      NetPrintf("Chip ID:  not set\n");
+      NetPrintf("  Chip ID: 0x%08x",gLdrChipId);
    }
 
-   NetPrintf("Serial:   %s\n",gbHaveLdrSn ? gLdrSn : "not set");
-
-   NetPrintf("MAC:      %02x:%02x:%02x:%02x:%02x:%02x\n",
+   NetPrintf("      MAC: %02x:%02x:%02x:%02x:%02x:%02x\n",
              (Mac1 >> 8) & 0xff,Mac1 & 0xff,
              Mac0 >> 24,(Mac0 >> 16) & 0xff,(Mac0 >> 8) & 0xff,Mac0 & 0xff);
+
+   if(gbHaveLdrSn) {
+      NetPrintf("   Serial: %s\n",gLdrSn);
+   }
 
    return RESULT_OK;
 }
@@ -1313,21 +1324,18 @@ int RebootCmd(char *CmdLine)
 int GetAdrAndLen(char **pCmdline,uint32_t *pAdr,uint32_t *pLen)
 {
    int Ret = RESULT_BAD_ARG;
-   const FlashInfo_t *pFlashInfo = spi_get_flashinfo();
-   uint32_t FlashSize;
 
    do {
-      if(pFlashInfo == NULL) {
+      if(gFlashInfo == NULL) {
          Ret = RESULT_INTERNAL_ERR;
          break;
       }
-      FlashSize = pFlashInfo->FlashSize;
 
       if(ConvertValue(pCmdline,pAdr)) {
          break;
       }
-      if(*pAdr > FlashSize) {
-         NetPrintf("Error 0x%x is past end of flash (0x%x).\n",*pAdr,FlashSize);
+      if(*pAdr > gFlashSize) {
+         NetPrintf("Error 0x%x is past end of flash (0x%x).\n",*pAdr,gFlashSize);
          break;
       }
 
@@ -1341,8 +1349,8 @@ int GetAdrAndLen(char **pCmdline,uint32_t *pAdr,uint32_t *pLen)
          break;
       }
 
-      if((*pAdr + *pLen) > FlashSize) {
-         *pLen = FlashSize - *pAdr;
+      if((*pAdr + *pLen) > gFlashSize) {
+         *pLen = gFlashSize - *pAdr;
          NetPrintf("Note: Length reduced to 0x%x to stay within flash\n",*pLen);
       }
       Ret = RESULT_OK;
@@ -1399,22 +1407,26 @@ int GetTftpTransferVals(char **pCmdLine,TransferType_t Type)
    return Ret;
 }
 
-bool CheckEmpty(uint32_t Adr,uint32_t PageSize,uint32_t EraseSize)
+bool CheckEmpty(uint32_t Adr)
 {
    bool Ret = true;
-   int Pages2Check = EraseSize / PageSize;
-   char *pEmpty = &gTemp[PageSize];
+   int Pages2Check = gEraseSize / gPageSize;
+   char *pEmpty = &gTemp[gPageSize];
    int i;
 
+// NB: all known flash chips used on the Pano have a page size of 256 bytes
+// so two copies should fit in gTemp
+   memset(pEmpty,0xff,gPageSize);
+
    for(i = 0; i < Pages2Check; i++) {
-      memset(gTemp,0xaa,PageSize);
-      spi_read(Adr,gTemp,PageSize);
-      if(memcmp(gTemp,pEmpty,PageSize) != 0) {
+      memset(gTemp,0xaa,gPageSize);
+      spi_read(Adr,gTemp,gPageSize);
+      if(memcmp(gTemp,pEmpty,gPageSize) != 0) {
       // not empty
          Ret = false;
          break;
       }
-      Adr += PageSize;
+      Adr += gPageSize;
    }
 
    return Ret;
@@ -1459,29 +1471,24 @@ int TftpTranserWait(tftp_ldr_internal *p)
 // read Pano data block into gTemp, return flash adr of first free word
 uint32_t ParseDataBlock()
 {
-   uint32_t DataPageOffset;
    uint32_t *pU32 = (uint32_t *) gTemp;
    uint32_t Tag;
    uint32_t ValueLen;
-   uint32_t TagLen;
    void *pValue;
    const FlashInfo_t *p = spi_get_flashinfo();
    uint32_t Ret = 0;
 
-   gbHaveLdrMac = false;
    gbHaveLdrBoardId = false;
    gbHaveLdrChipId = false;
    gbHaveLdrSn = false;
 
    do {
-      DataPageOffset = p->FlashSize - p->EraseSize;
-      spi_read(DataPageOffset,gTemp,sizeof(gTemp));
+      spi_read(gDataPageAdr,gTemp,sizeof(gTemp));
 
 // <32 bit tag> <32 bit length> <variable length data>...<tag><len><data>...
       while((Tag = *pU32) != 0xffffffff) {
          pU32++;
          ValueLen = *pU32++;
-         TagLen = ValueLen;
          pValue = pU32;
          LOG("Tag %ld Len %ld\n",Tag,ValueLen);
          if((ValueLen & 0x3) != 0) {
@@ -1511,33 +1518,23 @@ uint32_t ParseDataBlock()
                break;
 
             case TAG_BOARD_ID:
-               if(TagLen == sizeof(uint32_t)) {
-                  gLdrBoardId = *((uint32_t *) pValue);
-                  gbHaveLdrBoardId = true;
-               }
+               gLdrBoardId = *((uint32_t *) pValue);
+               gbHaveLdrBoardId = true;
                break;
 
             case TAG_CHIP_ID:
-               if(TagLen == sizeof(uint32_t)) {
-                  gLdrChipId = *((uint32_t *) pValue);
-                  gbHaveLdrChipId = true;
-               }
+               gLdrChipId = *((uint32_t *) pValue);
+               gbHaveLdrChipId = true;
                break;
 
             case TAG_SN:
-               if(TagLen > LDR_SN_LEN) {
-                  TagLen = LDR_SN_LEN;
-               }
-               memcpy(gLdrSn,pValue,TagLen);
-               gLdrSn[TagLen] = 0;
+               memcpy(gLdrSn,pValue,LDR_SN_LEN);
+               gLdrSn[LDR_SN_LEN + 1] = 0;
                gbHaveLdrSn = true;
                break;
 
             case TAG_MAC:
-               if(TagLen == ETH_HWADDR_LEN) {
-                  memcpy(gLdrMac,pValue,ETH_HWADDR_LEN);
-                  gbHaveLdrMac = true;
-               }
+               memcpy(gOurMac,pValue,ETH_HWADDR_LEN);
                break;
 
             default:
@@ -1547,13 +1544,13 @@ uint32_t ParseDataBlock()
    } while(false);
 
    if(pU32 != NULL) {
-      Ret = DataPageOffset + ((char *) pU32 - gTemp);
+      Ret = gDataPageAdr + ((char *) pU32 - gTemp);
    }
    else {
    // Not a valid data block, is it empty?
-      if(CheckEmpty(DataPageOffset,p->PageSize,p->EraseSize)) {
+      if(CheckEmpty(gDataPageAdr)) {
       // block is empty, use it
-         Ret = DataPageOffset;
+         Ret = gDataPageAdr;
       }
    }
 
@@ -1570,6 +1567,7 @@ uint32_t ParseDataBlock()
 // Registers 0x04 - 0x07 hold the 16 character ASCII serial number, with the
 // bytes of each register reversed ("2711" for "1172").
 #define FACTORY_TYPE_CFG_WR      0x1000
+#define FACTORY_TYPE_WR          0x4000
 #define FACTORY_REG_BRD_ID       0x00
 #define FACTORY_REG_CHIP_ID      0x01
 #define FACTORY_REG_SN_FIRST     0x04
@@ -1592,7 +1590,6 @@ typedef struct {
    bool bHaveBoardId;
    bool bHaveChipId;
    bool bHaveSn;
-   bool bHaveMac;
 } FactoryInfo_t;
 
 // A station MAC address must be unicast and not all zero
@@ -1614,93 +1611,79 @@ static bool ReadFactoryInfo(uint32_t Adr,FactoryInfo_t *pInfo)
    uint16_t Type;
    uint16_t Register;
    uint32_t Value;
-   uint32_t Upper = 0;
-   uint32_t Lower = 0;
-   bool bHaveUpper = false;
-   bool bHaveLower = false;
+   uint32_t HaveMac = 0;
    int SnRegs = 0;
    uint8_t *Mac = pInfo->Mac;
 
    memset(pInfo,0,sizeof(*pInfo));
    spi_read(Adr,Buf,FACTORY_BLOCK_LEN);
 
-// The first record must be the board ID
-   if(BE16(&Buf[0]) != FACTORY_TYPE_CFG_WR || BE16(&Buf[2]) != FACTORY_REG_BRD_ID) {
-      return false;
-   }
-   pInfo->Adr = Adr;
-
    for(p = Buf; p < &Buf[FACTORY_BLOCK_LEN]; p += 8) {
-      Type = BE16(p);
-      if(Type == 0xffff) {
+      if((Type = BE16(p)) == 0xffff) {
          break;
       }
-      if(Type != FACTORY_TYPE_CFG_WR) {
-         continue;
-      }
+
       Register = BE16(p + 2);
       Value = BE32(p + 4);
-      switch(Register) {
-         case FACTORY_REG_BRD_ID:
-            pInfo->BoardId = Value;
-            pInfo->bHaveBoardId = true;
+
+// All record types must be FACTORY_TYPE_WR or FACTORY_TYPE_CFG_WR
+      switch(Type) {
+         case FACTORY_TYPE_WR:
             break;
 
-         case FACTORY_REG_CHIP_ID:
-            pInfo->ChipId = Value;
-            pInfo->bHaveChipId = true;
-            break;
+         case FACTORY_TYPE_CFG_WR:
+            switch(Register) {
+               case FACTORY_REG_BRD_ID:
+                  pInfo->BoardId = Value;
+                  pInfo->bHaveBoardId = true;
+                  break;
 
-         case FACTORY_REG_MAC_UPPER:
-            Upper = Value;
-            bHaveUpper = true;
-            break;
+               case FACTORY_REG_CHIP_ID:
+                  pInfo->ChipId = Value;
+                  pInfo->bHaveChipId = true;
+                  break;
 
-         case FACTORY_REG_MAC_LOWER:
-            Lower = Value;
-            bHaveLower = true;
+               case FACTORY_REG_MAC_UPPER:
+                  Mac[0] = (uint8_t) (Value >> 8);
+                  Mac[1] = (uint8_t) Value;
+                  break;
+
+               case FACTORY_REG_MAC_LOWER:
+                  Mac[2] = (uint8_t) (Value >> 24);
+                  Mac[3] = (uint8_t) (Value >> 16);
+                  Mac[4] = (uint8_t) (Value >> 8);
+                  Mac[5] = (uint8_t) Value;
+                  break;
+
+               default:
+                  if(Register >= FACTORY_REG_SN_FIRST && 
+                     Register <= FACTORY_REG_SN_LAST) 
+                  {
+                  // Undo the byte swap: the record's last byte is the first character
+                     pSn = (uint8_t *) &pInfo->Sn[(Register - FACTORY_REG_SN_FIRST) * 4];
+                     pSn[0] = p[7];
+                     pSn[1] = p[6];
+                     pSn[2] = p[5];
+                     pSn[3] = p[4];
+                     SnRegs |= 1 << (Register - FACTORY_REG_SN_FIRST);
+                  }
+                  break;
+            }
             break;
 
          default:
-            if(Register >= FACTORY_REG_SN_FIRST && Register <= FACTORY_REG_SN_LAST) {
-            // Undo the byte swap: the record's last byte is the first character
-               pSn = (uint8_t *) &pInfo->Sn[(Register - FACTORY_REG_SN_FIRST) * 4];
-               pSn[0] = p[7];
-               pSn[1] = p[6];
-               pSn[2] = p[5];
-               pSn[3] = p[4];
-               SnRegs |= 1 << (Register - FACTORY_REG_SN_FIRST);
-            }
-            break;
+            LOG("Got Type 0x%x, aborting\n",Type);
+            return false;
       }
    }
-   pInfo->bHaveSn = SnRegs == 0xf;
 
-   if(bHaveUpper && bHaveLower && Upper <= 0xffff) {
-      Mac[0] = (uint8_t) (Upper >> 8);
-      Mac[1] = (uint8_t) Upper;
-      Mac[2] = (uint8_t) (Lower >> 24);
-      Mac[3] = (uint8_t) (Lower >> 16);
-      Mac[4] = (uint8_t) (Lower >> 8);
-      Mac[5] = (uint8_t) Lower;
-      pInfo->bHaveMac = IsValidMac(Mac);
-   }
-
-   return true;
-}
-
-// Use the MAC address from the pano_ldr data block (TAG_MAC), if it has a
-// valid one. Returns false if it doesn't, leaving gOurMac unchanged.
-static bool UseLdrMac(void)
-{
-   uint8_t *Mac = gLdrMac;
-
-   if(!gbHaveLdrMac || !IsValidMac(Mac)) {
+   if(!IsValidMac(Mac)) {
+   // MUST have MAC address or factory data block is invalid
+      LOG("Invalid MAC address\n");
       return false;
    }
-   memcpy(gOurMac,Mac,ETH_HWADDR_LEN);
-   ALOG("pano_ldr MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
-        Mac[0],Mac[1],Mac[2],Mac[3],Mac[4],Mac[5]);
+   memcpy(gOurMac,Mac,sizeof(gOurMac));
+   pInfo->bHaveSn = (SnRegs == 0xf);
    return true;
 }
 
@@ -1711,71 +1694,36 @@ static bool UseLdrMac(void)
 //   3. the compiled-in default (MAC_ADR)
 // If bLdrBlockEmpty is true, the pano_ldr data block has no entries yet:
 // copy the board ID, chip ID, serial number and MAC address into it.
-void GetFactoryInfo(bool bLdrBlockEmpty)
+void GetFactoryInfo()
 {
 // The G2 rev B (16 MB flash) keeps it at 0x8c0000. The wiki gives both
 // 0x6b0000 and 0x6c0000 for the G2 rev C (8 MB flash), so try both.
    static const uint32_t RevBAdr[] = {0x8c0000};
    static const uint32_t RevCAdr[] = {0x6b0000,0x6c0000};
    const FlashInfo_t *pFlash = spi_get_flashinfo();
-   const uint32_t *pAdr;
-   int Count;
    FactoryInfo_t Info;
    uint8_t *Mac = Info.Mac;
-   bool bFound = false;
    int i;
 
-   if(pFlash->FlashSize == 16 * 1024 * 1024) {
-      pAdr = RevBAdr;
-      Count = sizeof(RevBAdr) / sizeof(RevBAdr[0]);
-   }
-   else {
-      pAdr = RevCAdr;
-      Count = sizeof(RevCAdr) / sizeof(RevCAdr[0]);
-   }
-
-   for(i = 0; i < Count; i++) {
-      if(ReadFactoryInfo(pAdr[i],&Info)) {
-         bFound = true;
-         break;
-      }
-   }
-
-   if(bFound && Info.bHaveMac) {
-      memcpy(gOurMac,Mac,ETH_HWADDR_LEN);
-      ALOG("factory MAC %02x:%02x:%02x:%02x:%02x:%02x @ 0x%lx\n",
-           Mac[0],Mac[1],Mac[2],Mac[3],Mac[4],Mac[5],Info.Adr);
-   }
-   else {
-      if(bFound) {
-         ALOG("no factory MAC @ 0x%lx\n",Info.Adr);
-      }
-      else {
-         ALOG("no factory data block found\n");
-      }
-      if(!UseLdrMac()) {
-         ALOG("using default MAC\n");
-      }
-   }
-
-   if(!bFound) {
+   if(!ReadFactoryInfo(gFlashSize == REV_B_FLASH_SIZE ? 
+                      REV_B_PANO_DATA : REV_C_PANO_DATA,
+                      &Info))
+   {
       return;
    }
+   memcpy(gOurMac,Mac,ETH_HWADDR_LEN);
+   ALOG("factory MAC %02x:%02x:%02x:%02x:%02x:%02x @ 0x%lx\n",
+        Mac[0],Mac[1],Mac[2],Mac[3],Mac[4],Mac[5],Info.Adr);
+   AddBoardInfo(TAG_MAC,sizeof(Info.Mac),Info.Mac);
 
-   if(bLdrBlockEmpty) {
-      ALOG("data block empty, copying factory info\n");
-      if(Info.bHaveBoardId) {
-         AddBoardInfo(TAG_BOARD_ID,sizeof(Info.BoardId),&Info.BoardId);
-      }
-      if(Info.bHaveChipId) {
-         AddBoardInfo(TAG_CHIP_ID,sizeof(Info.ChipId),&Info.ChipId);
-      }
-      if(Info.bHaveSn) {
-         AddBoardInfo(TAG_SN,sizeof(Info.Sn),Info.Sn);
-      }
-      if(Info.bHaveMac) {
-         AddBoardInfo(TAG_MAC,sizeof(Info.Mac),Info.Mac);
-      }
+   if(Info.bHaveBoardId) {
+      AddBoardInfo(TAG_BOARD_ID,sizeof(Info.BoardId),&Info.BoardId);
+   }
+   if(Info.bHaveChipId) {
+      AddBoardInfo(TAG_CHIP_ID,sizeof(Info.ChipId),&Info.ChipId);
+   }
+   if(Info.bHaveSn) {
+      AddBoardInfo(TAG_SN,sizeof(Info.Sn),Info.Sn);
    }
 }
 
@@ -1787,10 +1735,9 @@ void AddBoardInfo(Tag_t Tag,size_t Len,void *TagData)
    uint32_t WriteOffset = ParseDataBlock();
    uint32_t BufOffset;
    uint32_t EntryLen = (sizeof(uint32_t) * 2) + Len;
-   const FlashInfo_t *p = spi_get_flashinfo();
 
    if(WriteOffset != 0) {
-      BufOffset = WriteOffset - (p->FlashSize - p->EraseSize);
+      BufOffset = WriteOffset - (gFlashInfo->FlashSize - gFlashInfo->EraseSize);
       pFirstUnused = pU32 = (uint32_t *) &gTemp[BufOffset];
       BytesAvailable = sizeof(gTemp) - BufOffset;
       BytesAvailable -= EntryLen;

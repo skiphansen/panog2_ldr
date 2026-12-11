@@ -13,7 +13,3 @@ ise/work/
 fpga/firmware.mem
 fpga/build/
 
-# Generated release artifacts (FPGA bitstreams and patched installers)
-prebuilt/*.bit
-prebuilt/*.bin
-prebuilt/install_rev_*
