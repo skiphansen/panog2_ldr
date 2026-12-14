@@ -23,6 +23,10 @@ help:
 	@echo "                  make the patched installers (prebuilt/install_rev_b/c)"
 	@echo
 	@echo "   other make targets: build_all, clean_all, run"
+	@echo
+	@echo "   Set V=1 for verbose builds"
+	@echo "   Optional: Set PROG_FPGA_OFFSET for prog_fpga to override default address"
+
      
 build_all:
 	make -C $(INIT_APP) init_image

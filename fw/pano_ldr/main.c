@@ -193,7 +193,7 @@ void AddBoardInfo(Tag_t Tag,size_t Len,void *TagData);
 int ButtonPressed(void);
 void ReBoot(uint32_t SpiAdr);
 
-const char gVerStr[] = "Pano LDR v0.04 compiled " __DATE__ " " __TIME__ "\r\n";
+const char gVerStr[] = "Pano LDR v0.05 compiled " __DATE__ " " __TIME__ "\r\n";
 
 int AutoBootCmd(char *CmdLine);
 int AutoEraseCmd(char *CmdLine);
@@ -265,8 +265,10 @@ int main(int argc, char *argv[])
    gEraseSize = gFlashInfo->EraseSize;
    gPageSize = gFlashInfo->PageSize;
    gDataPageAdr = gFlashSize - gEraseSize;
+   ParseDataBlock();
+   ALOG_R(gVerStr);
+   ALOG_R("Autoboot %s\n",Mode[gAutoBoot]);
 
-   LOG("Is 0x%x empty ?\n",gDataPageAdr);
    if(CheckEmpty(gDataPageAdr)) {
       LOG("Pano_ldr data page is empty\n");
       GetFactoryInfo();
@@ -275,7 +277,7 @@ int main(int argc, char *argv[])
    // auto boot now
       ReBoot(gAutoBootAdr);
    }
-   bAutoBootWait = gAutoBoot == AUTOBOOT_DELAYED;
+   bAutoBootWait = (gAutoBoot == AUTOBOOT_DELAYED);
    AutoBootStart = sys_now();
 
    lwip_init();
@@ -284,10 +286,6 @@ int main(int argc, char *argv[])
    ClearRxFifo();
 
    for(; ; ) {
-      if(gAutoBoot == AUTOBOOT_OFF && ButtonPressed()) {
-         // auto boot now
-         ReBoot(gAutoBootAdr);
-      }
       UpdateLEDs();
       pano_netif_poll();
       if(bAutoBootWait) {
@@ -1147,11 +1145,13 @@ int MapCmd(char *CmdLine)
 
 void ReBoot(uint32_t SpiAdr)
 {
-   LOG("0x%x\n",SpiAdr);
+   ALOG_R("Rebooting @0x%x\n",SpiAdr);
 
    REG_WR(GPIO_BASE + BOOT_SPI_ADR,SpiAdr);
    REG_WR(GPIO_BASE + REBOOT_ADR,1);
+   timer_sleep_us(100);
    REG_WR(GPIO_BASE + REBOOT_ADR,0);
+   ALOG_R("Reboot failed\n");
 }
 
 int GetOnOff(char *CmdLine,bool *pOnOff)
