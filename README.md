@@ -12,9 +12,9 @@ pano_ldr is a bitstream for the Pano which can be co-resident with the user's
 bitstream. This means that pano_ldr may be used to update the Pano over and
 over as many times as desired.
 
-It is possible to install pano_ldr on a factory stock Pano G2 using [pano_progfpga](https://github.com/skiphansen/pano_progfpga)
-without opening the case.  This is particularly important for owners of the 
-DZ22-2 since it's almost impossible to open the case without damage to the 
+An install script is provided that can install pano_ldr on a factory stock 
+Pano G2 without opening the case.  This is particularly important for owners of 
+the DZ22-2 since it's  almost impossible to open the case without damage to the 
 case, the user or both.
 
 Once pano_ldr has been installed the user can telnet into the Pano and issue 
@@ -23,6 +23,38 @@ commands to read and write Pano's SPI flash and load FPGA applications.
 Unlike Pano's original progfpga utility pano_ldr is fast, limited only by the 
 speed of the flash chip itself.  Flashing with pano_ldr over the network is just 
 as fast or faster than as using a JTAG programmer.
+
+## Support
+
+If you have questions or need help or just encouragement please join us on 
+[Discord](https://discord.gg/DsxYY4Mxjz) !
+
+## HW Requirements
+
+* A Pano Logic G2 (the one with a DVI port) or a DZ22-2
+* A suitable 5 volt power supply
+
+## Software Requirements
+
+* DHCP server somewhere on the LAN
+* TFTP server somewhere on the LAN
+
+## Installation
+
+> [!NOTE]  
+> New for 2026: a Linux host or VM is not longer required to install pano_ldr 
+> over the network.  The old install_pano_ldr.sh script has been replaced 
+> by install_pano_ldr.py which can run on Linux, MacOS or Windows.
+
+There are two way to install the loader, using a JTAG programmer or over the 
+network.
+
+[Using a JTAG programmer](docs/JtagInstall.md) 
+is the fastest way for a developer who already has a JTAG programmer connected. 
+
+If you don't have a JTAG programmer or want to avoid opening the case and
+connecting it then [installing over the network](docs/NetInstall.md)
+is the way to go.
 
 # Usage
 
@@ -38,7 +70,7 @@ skip@Dell-7040:~/pano/working/panog2_ldr$ telnet pano_ldr
 Trying 192.168.123.196...
 Connected to pano_ldr.lan.
 Escape character is '^]'.
-Pano LDR v0.04 compiled Dec 10 2026 11:04:04
+Pano LDR v0.05 compiled Dec 14 2026 07:23:16
 ldr> help
 Commands:
   autoboot  - [ on | off | delayed ]
@@ -98,30 +130,6 @@ Pano which causes pano_ldr to abort the autoboot and begin normal operation.
 
 The autoboot and bootadr commands are used to configure the auto bootmode.
 
-## HW Requirements
-
-* A Pano Logic G2 (the one with a DVI port) or a DZ22-2
-* A suitable 5 volt power supply
-
-## Software Requirements
-
-* Host (or VM) capable of running 32 bit Linux programs
-* DHCP server somewhere on the LAN
-* TFTP server somewhere on the LAN
-
-## Installation
-
-There are two way to install the loader, using a JTAG programmer or over the 
-network.
-
-[Using a JTAG programmer](docs/JtagInstall.md) 
-is the fastest way for a developer who already has a JTAG programmer connected. 
-
-If you don't have a JTAG programmer or want to avoid opening the case and
-connecting it then [installing over the network](docs/NetInstall.md)
-is the way to go.
-
-
 ## Erase Boundaries
 
 Flash chips can be read and written in single byte increments, however they
@@ -162,18 +170,6 @@ on an erase boundary
 Pano_ldr saves its configuration in the flash's last erase block. This a
 convenient location and it has been empty on every Pano which I have seen.
 
-# Flash Partitioning
-
-Once pano_mon has been installed it is possible to repartition flash to make 
-it more efficient and convenient.  
-
-Using bit stream compression is an easy way to save flash space and all it
-takes setting a bitgen configuration varaible.
-
-For example a compressed bit stream of pano_ldr for rev B occupies 10 256k flash 
-sectors rather than 17.  On the rev C it occupies 35 flash 64k sectors rather
-than 51.
-
 # Building everything from sources
 
 **NB:** While it may be possible to use Windows for development I haven't 
@@ -211,3 +207,4 @@ Links to other Pano logic information can be found on the
 
 My original work (the Pano ethernet_mac glue code and pano_ldr firmware) is 
 released under the GNU General Public License, version 2.
+
