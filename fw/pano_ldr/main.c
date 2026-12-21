@@ -112,6 +112,12 @@ typedef struct {
 #define REV_C_PANO_DATA    0x6c0000
 #define GOLDEN_IMAGE_ADR   0x40000
 
+// DZ22-2 PWR_STATUS values, see UpdatePwrStatus()
+#define PWR_STATUS_REBOOT  0  // Booting another bitstream
+#define PWR_STATUS_NO_NET  1  // Switch flashes red, LCD: "no network available"
+#define PWR_STATUS_HAVE_IP 2  // Switch flashes yellow fast, LCD: "connecting"
+#define PWR_STATUS_CONNECTED 3 // Switch flashes yellow slowly, LCD: "connecting"
+
 #define AUTOBOOT_OFF       0
 #define AUTOBOOT_ON        1
 #define AUTOBOOT_DELAYED   2
@@ -158,6 +164,7 @@ int gAutoBoot;
 uint32_t sys_now(void);
 uint32_t gAutoBootAdr = GOLDEN_IMAGE_ADR;
 uint32_t gBoardID;
+bool gbIsDZ22;
 const char DelayedStr[] = "delayed";
 const char *Mode[] = { "off","on",DelayedStr};
 const FlashInfo_t *gFlashInfo;
@@ -192,8 +199,11 @@ void GetFactoryInfo(void);
 void AddBoardInfo(Tag_t Tag,size_t Len,void *TagData);
 int ButtonPressed(void);
 void ReBoot(uint32_t SpiAdr);
+bool IsDZ22(void);
+void SetPwrStatus(uint32_t Value);
+void UpdatePwrStatus(void);
 
-const char gVerStr[] = "Pano LDR v0.05 compiled " __DATE__ " " __TIME__ "\r\n";
+const char gVerStr[] = "Pano LDR v0.06 compiled " __DATE__ " " __TIME__ "\r\n";
 
 int AutoBootCmd(char *CmdLine);
 int AutoEraseCmd(char *CmdLine);
@@ -273,6 +283,7 @@ int main(int argc, char *argv[])
       LOG("Pano_ldr data page is empty\n");
       GetFactoryInfo();
    }
+   gbIsDZ22 = IsDZ22();
    if(gAutoBoot == AUTOBOOT_ON && !ButtonPressed()) {
    // auto boot now
       ReBoot(gAutoBootAdr);
@@ -287,6 +298,7 @@ int main(int argc, char *argv[])
 
    for(; ; ) {
       UpdateLEDs();
+      UpdatePwrStatus();
       pano_netif_poll();
       if(bAutoBootWait) {
       // a received command line or a new button press ends the wait for good
@@ -1146,6 +1158,9 @@ int MapCmd(char *CmdLine)
 void ReBoot(uint32_t SpiAdr)
 {
    ALOG_R("Rebooting @0x%x\n",SpiAdr);
+   if(gbIsDZ22) {
+      SetPwrStatus(PWR_STATUS_REBOOT);
+   }
 
    REG_WR(GPIO_BASE + BOOT_SPI_ADR,SpiAdr);
    REG_WR(GPIO_BASE + REBOOT_ADR,1);
@@ -1740,8 +1755,7 @@ void AddBoardInfo(Tag_t Tag,size_t Len,void *TagData)
       BufOffset = WriteOffset - (gFlashInfo->FlashSize - gFlashInfo->EraseSize);
       pFirstUnused = pU32 = (uint32_t *) &gTemp[BufOffset];
       BytesAvailable = sizeof(gTemp) - BufOffset;
-      BytesAvailable -= EntryLen;
-      if(BytesAvailable >= sizeof(uint32_t)) {
+      if(BytesAvailable >= EntryLen + sizeof(uint32_t)) {
       // The new data fits, write it
          *pU32++ = (uint32_t) Tag;
          *pU32++ = (uint32_t) Len;
@@ -1758,4 +1772,63 @@ int ButtonPressed()
 {
    return (REG_RD(GPIO_BASE + GPIO_INPUT) & GPIO_BIT_PANO_BUTTON) ? 0 : 1;
 }
+
+// Check the board ID in the pano_ldr data block. Blocks written by versions
+// before v0.04 don't have one, use the first record of the factory block then
+bool IsDZ22()
+{
+   uint8_t Buf[8];
+
+   if(gbHaveLdrBoardId) {
+      return gLdrBoardId == BOARD_ID_DZ22_2;
+   }
+   if(gFlashSize != REV_B_FLASH_SIZE) {
+      return false;
+   }
+   spi_read(REV_B_PANO_DATA,Buf,sizeof(Buf));
+
+   return BE16(Buf) == FACTORY_TYPE_CFG_WR &&
+          BE16(Buf + 2) == FACTORY_REG_BRD_ID &&
+          BE32(Buf + 4) == BOARD_ID_DZ22_2;
+}
+
+// Only call this on a DZ22-2, it enables the PWR_STATUS outputs.
+// All 4 bits change in one write so the LCD controller never sees a mix
+void SetPwrStatus(uint32_t Value)
+{
+   uint32_t Temp = REG_RD(GPIO_BASE + GPIO_OUTPUT) & ~GPIO_PWR_STATUS_BITS;
+
+   REG_WR(GPIO_BASE + GPIO_OUTPUT,Temp | (Value << GPIO_PWR_STATUS_SHIFT));
+   Temp = REG_RD(GPIO_BASE + GPIO_DIRECTION);
+   REG_WR(GPIO_BASE + GPIO_DIRECTION,Temp | GPIO_PWR_STATUS_BITS);
+}
+
+// Tell the DZ22-2's LCD controller what we are doing. Only writes the pins
+// when the state changes
+void UpdatePwrStatus()
+{
+   static enum { ST_INIT, ST_NO_NET, ST_HAVE_IP, ST_CONNECTED } LastState;
+   int State;
+
+   if(!gbIsDZ22) {
+      return;
+   }
+
+   if(gTcpCon != NULL) {
+      State = ST_CONNECTED;
+   }
+   else if((gEthStatus & ETH_STATUS_LINK_UP) && dhcp_supplied_address(&gNetif)) {
+      State = ST_HAVE_IP;
+   }
+   else {
+      State = ST_NO_NET;
+   }
+
+   if(State != LastState) {
+      LastState = State;
+      SetPwrStatus(State == ST_CONNECTED ? PWR_STATUS_CONNECTED :
+                   State == ST_HAVE_IP ? PWR_STATUS_HAVE_IP : PWR_STATUS_NO_NET);
+   }
+}
+
 

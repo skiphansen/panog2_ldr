@@ -19,8 +19,7 @@ help:
 	@echo "   make start_console (bit stream must be loaded)"
 	@echo
 	@echo "   make release - clean and rebuild both revs, copy the bitstreams to"
-	@echo "                  prebuilt/pano-g2.bit and prebuilt/pano-g2-c.bit, and"
-	@echo "                  make the patched installers (prebuilt/install_rev_b/c)"
+	@echo "                  prebuilt/pano-g2.bit and prebuilt/pano-g2-c.bit"
 	@echo
 	@echo "   other make targets: build_all, clean_all, run"
 	@echo
@@ -52,8 +51,7 @@ reset:
 	make -C fpga reset
 
 # Clean and rebuild both revs (they share fpga/build/), copy each bitstream
-# into prebuilt/, then make the patched installers.
-# mak_install_progs.sh uses paths relative to prebuilt/ and bash syntax.
+# into prebuilt/.
 release:
 	$(MAKE) PLATFORM=pano-g2 clean_all
 	$(MAKE) PLATFORM=pano-g2 build_all
@@ -61,6 +59,5 @@ release:
 	$(MAKE) PLATFORM=pano-g2-c clean_all
 	$(MAKE) PLATFORM=pano-g2-c build_all
 	cp $(BIT_FILE) prebuilt/pano-g2-c.bit
-	cd prebuilt && bash ./mak_install_progs.sh
 
 

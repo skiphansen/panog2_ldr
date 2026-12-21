@@ -22,6 +22,13 @@ NET "led_green"             LOC = F13 | IOSTANDARD = LVCMOS33;
 # Pano Button Input, Active Low
 NET "pano_button"           LOC = H12 | IOSTANDARD = LVCMOS33 | PULLUP;
 
+# DZ22-2 only: status code to the LCD controller (NT68668). Left undriven on a
+# G2, the pulldowns match the bitgen default for unused pins (UnusedPin).
+NET "pwr_status[0]"         LOC = F8  | IOSTANDARD = LVCMOS33 | PULLDOWN;
+NET "pwr_status[1]"         LOC = F9  | IOSTANDARD = LVCMOS33 | PULLDOWN;
+NET "pwr_status[2]"         LOC = H10 | IOSTANDARD = LVCMOS33 | PULLDOWN;
+NET "pwr_status[3]"         LOC = H11 | IOSTANDARD = LVCMOS33 | PULLDOWN;
+
 # Wolfson codec audio interface
 #NET "codec_scl" LOC = U17 | IOSTANDARD = LVCMOS33;
 #NET "codec_sda" LOC = AB17 | IOSTANDARD = LVCMOS33;

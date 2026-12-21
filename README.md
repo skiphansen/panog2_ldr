@@ -70,7 +70,7 @@ skip@Dell-7040:~/pano/working/panog2_ldr$ telnet pano_ldr
 Trying 192.168.123.196...
 Connected to pano_ldr.lan.
 Escape character is '^]'.
-Pano LDR v0.05 compiled Dec 14 2026 07:23:16
+Pano LDR v0.06 compiled Dec 14 2026 07:23:16
 ldr> help
 Commands:
   autoboot  - [ on | off | delayed ]
@@ -118,17 +118,9 @@ seconds pano_ldr checks if the Pano button is pressed.  If the button
 is pressed pano_ldr will enter normal operation, otherwise it will load the 
 application bitstream.
 
-A delayed autoboot mode is provided for the DZ22-2 which lacks a dedicated Pano 
-button.  When the delayed mode is enabled pano_ldr will wait for 15 seconds for 
-a "button" press or a command to be received via a telnet connection before 
-autobooting the application.  
-
-This allows pano_ldr to be entered on a DZ22-2 from power off by slowly 
-clicking the power button twice. The first click turns on the DZ22-2, the 
-second click causes the LCD controller to send a Pano Button press to the 
-Pano which causes pano_ldr to abort the autoboot and begin normal operation.
-
 The autoboot and bootadr commands are used to configure the auto bootmode.
+
+If you have a DZ22-2 see [notes](#dz22-2-notes).
 
 ## Erase Boundaries
 
@@ -191,6 +183,22 @@ strongly suggest building a serial cable to allow the capability to be used if
 you are interested in modifying the firmware.
 
 Please see the [fpga_test_soc](https://github.com/skiphansen/fpga_test_soc/tree/master/fpga/panologic_g2#serial-port) for more information.
+
+# DZ22-2 Notes
+
+A delayed autoboot mode is provided for the DZ22-2 which lacks a dedicated Pano 
+button.  When the delayed mode is enabled pano_ldr will wait for 15 seconds for 
+a command to be received via a telnet connection before autobooting the application.  
+
+The DZ22-2's LED and screen reflect status during boot.
+
+| Power Switch | LCD |
+| - | - |
+| solid yellow | After timeout "no signal, going to sleep" | This should not happen, if it does please open an issue |
+| flashing red | "no network available, please check network connection"| Unable to get IP address via DHCP |
+| fast flashing yellow | "connecting please wait"| Waiting for telnet connection |
+| slow flashing yellow | "connecting please wait"| Telnet client connected |
+| solid green | Prior screen cleared, if no video "no signal, going to sleep" | The loaded application did't generated video or the scan rate converter was unable to sync to the generated video|
 
 # Acknowledgement and Thanks
 This project uses code from several other projects including:

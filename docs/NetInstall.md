@@ -76,6 +76,12 @@ The Pano button's LEDs are used to show pano_ldr's network state.
 Once the Pano button begins blinking green you should be able to telnet into
 pano_ldr.
 
-DZ22-2 note: The LED on the DZ22-2 is not directly controlled by the Pano so it
-will not change state.
+DZ22-2 note: The DZ22-2 has a power switch LED controlled by the LCD controller
+instead of a Pano button LED:
+
+| State | Power switch LED |
+| - | - |
+| Ethernet link down or IP address not assigned | Flashing red |
+| IP address assigned by DHCP, not connected | Fast flashing yellow |
+| User connected | Slow flashing yellow |
 

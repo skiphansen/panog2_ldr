@@ -9,6 +9,7 @@ module top
     ,output          led_red
     ,inout           led_green
     ,inout           led_blue
+    ,inout  [3:0]    pwr_status
 
     // UART
     ,input           uart_txd_i
@@ -201,7 +202,8 @@ assign spi_so_w    = flash_so_i;
 // 5: Wolfson codec SDA
 // 6: Wolfson codec SCL
 // 7: GMII reset
-// 9...31: Not implmented
+// 8...11: In/out - DZ22-2 PWR_STATUS[3:0], high-Z until enabled by firmware
+// 12...31: Not implmented
 //-----------------------------------------------------------------
 
 assign gpio_in_w[0]  = gpio_out_w[0];
@@ -225,9 +227,15 @@ assign gpio_in_w[5]  = codec_sda;
 assign codec_scl = gpio_out_en_w[6]  ? gpio_out_w[6]  : 1'bz;
 assign gpio_in_w[6]  = codec_scl;
 
+assign gpio_in_w[7]  = 1'b0;
+
 genvar i;
 generate
-for (i=7; i < 32; i=i+1) begin : gpio_in
+for (i=0; i < 4; i=i+1) begin : pwr_status_io
+    assign pwr_status[i] = gpio_out_en_w[8+i] ? gpio_out_w[8+i] : 1'bz;
+    assign gpio_in_w[8+i] = pwr_status[i];
+end
+for (i=12; i < 32; i=i+1) begin : gpio_in
     assign gpio_in_w[i]  = 1'b0;
 end
 endgenerate

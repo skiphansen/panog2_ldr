@@ -217,7 +217,8 @@
 #define LWIP_FIONREAD_LINUXMODE         0
 #define LWIP_SOCKET_SELECT              1
 #define LWIP_SOCKET_POLL                1
-#define LWIP_STATS                      1
+#define LWIP_STATS                      0
+#if LWIP_STATS   // lwIP sets all of these to 0 otherwise
 #define LWIP_STATS_DISPLAY              0
 #define LINK_STATS                      1
 #define ETHARP_STATS                    (LWIP_ARP)
@@ -236,6 +237,7 @@
 #define MLD6_STATS                      (LWIP_IPV6 && LWIP_IPV6_MLD)
 #define ND6_STATS                       (LWIP_IPV6)
 #define MIB2_STATS                      0
+#endif
 #define LWIP_CHECKSUM_CTRL_PER_NETIF    0
 #define CHECKSUM_GEN_IP                 1
 #define CHECKSUM_GEN_UDP                1
