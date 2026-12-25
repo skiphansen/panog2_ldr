@@ -22,6 +22,7 @@ The block starts with factory records, 8 bytes each, big-endian:
     bytes 0-1  Type      0x1000 = CFG WR opcode, 0x4000 = WR opcode
     bytes 2-3  Register  (configuration register number / write address)
     bytes 4-7  Value     32 bit
+Register names come from docs/TNP.md.
 
 pano_ldr entries follow the factory records (or start the block, in
 pano_ldr's own block), using its <u32 tag><u32 len><data, padded to 4 bytes>
@@ -73,15 +74,43 @@ BOARD_IDS = {
 CFG_REG_NAMES = {
     0x00: "Board ID",
     0x01: "Chip ID",
+    0x02: "Scratch (guess)",
     0x04: "Serial 3210",
     0x05: "Serial 7654",
     0x06: "Serial BA98",
     0x07: "Serial FEDC",
     0x10: "MAC upper 2 bytes",
     0x11: "MAC lower 4 bytes",
+    0x12: "IP address",
+    0x13: "Netmask",
+    0x16: "Gateway",
     0x18: "Peer IP address",
+    0x20: "Progress timeout",
+    0x21: "TNP ACK timeout",
+    0x22: "TNP NACK timeout",
+    0x23: "TNP pkt timeout",
+    0x25: "TNP TX con timeout",
+    0x26: "TNP con timeout",
+    0x27: "Watchdog",
+    0x28: "Reply disable",
+    0x29: "TNP RST timeout",
     0x30: "ncp_ctrl",
+    0xFF: "SPI lock",
 }
+CFG_IP_REGS = (0x12, 0x13, 0x16, 0x18)
+
+# LED state n: pattern at 0x8010 + n, "off" color at 0x8080 + 2n, "on" at 0x8081 + 2n
+LED_STATES = ("Startup", "No link", "No IP", "Has IP", "Btn pending", "Connected", "Btn down")
+LED_PATTERN = 0x8010
+LED_COLOR = 0x8080
+WR_REG_NAMES = {
+    0xFF: "SPI lock",
+    0x8000: "LED enable",
+}
+for _n, _state in enumerate(LED_STATES):
+    WR_REG_NAMES[LED_PATTERN + _n] = _state + " blink"
+    WR_REG_NAMES[LED_COLOR + 2 * _n] = _state + " off"
+    WR_REG_NAMES[LED_COLOR + 2 * _n + 1] = _state + " on"
 
 LDR_TAGS = {
     0x6DAC4: "AUTO_BOOT",
@@ -187,10 +216,41 @@ def describe_cfg(reg, value):
             value >> 16, value & 0xFFFF)
     if 0x04 <= reg <= 0x07:
         return repr(struct.pack(">I", value).decode("ascii", errors="replace"))
-    if reg == 0x18:
+    if reg in CFG_IP_REGS:
         return str(ipaddress.IPv4Address(value))
     if reg == 0x30:
         return "DHCP start bit (LSB) %s" % ("set" if value & 1 else "clear")
+    if reg == 0x27:
+        return "%s, %d ms" % ("on" if value & 0x10000 else "off", value & 0xFFFF)
+    if reg == 0x28:
+        return "connectionless replies %s, broadcast replies %s" % (
+            "off" if value & 1 else "on", "off" if value & 2 else "on")
+    if reg == 0xFF:
+        return "locked" if value & 1 else "unlocked"
+    return ""
+
+
+def describe_led_color(value):
+    """LED color: 3 enable bits and a level for each of red, green and blue.
+    The green level has 7 bits, the others 8; all are shown as a percentage."""
+    parts = []
+    for name, en_shift, shift, top in (("red", 29, 21, 0xFF), ("green", 18, 11, 0x7F), ("blue", 8, 0, 0xFF)):
+        enable, level = (value >> en_shift) & 7, (value >> shift) & top
+        if enable and level:
+            text = "%s %d%%" % (name, round(level * 100 / top))
+            parts.append(text if enable == 7 else text + " (enable %d)" % enable)
+    return ", ".join(parts) or "dark"
+
+
+def describe_wr(reg, value):
+    if reg == 0xFF:
+        return "locked" if value & 1 else "unlocked"
+    if reg == 0x8000:
+        return "on" if value & 1 else "off"
+    if LED_PATTERN <= reg < LED_PATTERN + len(LED_STATES):
+        return "pattern 0x%x" % value if value else "steady (off color)"
+    if LED_COLOR <= reg < LED_COLOR + 2 * len(LED_STATES):
+        return describe_led_color(value)
     return ""
 
 
@@ -232,7 +292,7 @@ def dump(data, offset, how, verbose):
             cfg[reg] = value
             tname, name, dec = "CFG WR", CFG_REG_NAMES.get(reg, "unknown"), describe_cfg(reg, value)
         else:
-            tname, name, dec = "WR", "", ""
+            tname, name, dec = "WR", WR_REG_NAMES.get(reg, "unknown"), describe_wr(reg, value)
         if verbose:
             print("  0x%06x %-7s 0x%04x   0x%08x %-18s %s" % (pos, tname, reg, value, name, dec))
 
